@@ -25,6 +25,7 @@ pub mod portfolio_exports;
 pub mod portfolio_ledger;
 pub mod portfolio_pnl;
 pub mod portfolio_snapshots;
+pub mod protocol_revenue;
 
 // ── Re-export every public item from each repository module ──────────────────
 // This keeps the `crate::db::*` call surface identical to the original
@@ -152,6 +153,13 @@ pub use discussions::{
     create_comment, edit_comment, list_thread, report_comment, set_moderation_state,
     soft_delete_comment, Comment, CommentError, CommentReport, ModerationState, ThreadNode,
     DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DEPTH, MAX_BODY_BYTES_LIMIT, MAX_DEPTH_LIMIT,
+};
+
+pub use protocol_revenue::{
+    get_market_revenue, get_market_revenue_view, insert_protocol_revenue_event,
+    insert_protocol_revenue_event_tx, list_market_revenue_events, reconcile_market_revenue,
+    MarketRevenueEvent, MarketRevenueEventKind, MarketRevenueReconciliation,
+    MarketRevenueSummary, MarketRevenueView, ProtocolRevenueError, RevenueReconciliationStatus,
 };
 
 use std::time::Duration;
@@ -297,6 +305,89 @@ pub async fn create_pool(config: &Config) -> Result<PgPool, PoolCreationError> {
     )
     .await
 }
+
+// ── Request deadline propagation ──────────────────────────────────────────────
+
+/// Error returned when a database operation is cancelled because the caller's
+/// request deadline expired before the query completed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineExceeded {
+    /// The remaining budget that was applied to the query, in milliseconds.
+    pub budget_ms: u64,
+}
+
+impl std::fmt::Display for DeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "database operation cancelled: request deadline exceeded (budget {}ms)",
+            self.budget_ms
+        )
+    }
+}
+
+impl std::error::Error for DeadlineExceeded {}
+
+/// Convert a remaining request budget into a query timeout, returning `None`
+/// when the budget is already exhausted.
+///
+/// A zero or negative remaining budget means the caller has no time left, so
+/// the query must not be started at all.
+pub fn query_timeout_from_budget(remaining: Duration) -> Option<Duration> {
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(remaining)
+    }
+}
+
+/// Run `op` bounded by the caller's remaining request budget.
+///
+/// The future is dropped (cancelling the in-flight query) as soon as the
+/// budget expires, and a [`DeadlineExceeded`] error is returned so callers can
+/// map it to a stable retryable response. If the budget is already exhausted
+/// the operation is never polled.
+pub async fn with_request_deadline<T, Fut, E>(
+    remaining: Duration,
+    op: Fut,
+) -> Result<T, DeadlineError<E>>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let Some(timeout) = query_timeout_from_budget(remaining) else {
+        return Err(DeadlineError::Deadline(DeadlineExceeded {
+            budget_ms: remaining.as_millis() as u64,
+        }));
+    };
+
+    match tokio::time::timeout(timeout, op).await {
+        Ok(result) => result.map_err(DeadlineError::Operation),
+        Err(_) => Err(DeadlineError::Deadline(DeadlineExceeded {
+            budget_ms: timeout.as_millis() as u64,
+        })),
+    }
+}
+
+/// Outcome of [`with_request_deadline`]: either the operation's own error or a
+/// deadline expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeadlineError<E> {
+    /// The operation completed with its own error.
+    Operation(E),
+    /// The request budget expired and the operation was cancelled.
+    Deadline(DeadlineExceeded),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for DeadlineError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeadlineError::Operation(err) => write!(f, "{err}"),
+            DeadlineError::Deadline(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for DeadlineError<E> {}
 
 // ── Readiness probe ───────────────────────────────────────────────────────────
 
@@ -554,5 +645,73 @@ mod tests {
         };
         assert!(claimed.can_retry());
         assert_eq!(claimed.remaining_attempts(), 3);
+    }
+
+    #[test]
+    fn query_timeout_from_budget_rejects_exhausted_budget() {
+        assert_eq!(query_timeout_from_budget(Duration::ZERO), None);
+        assert_eq!(
+            query_timeout_from_budget(Duration::from_millis(25)),
+            Some(Duration::from_millis(25))
+        );
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_returns_operation_result_within_budget() {
+        let result: Result<u32, DeadlineError<&str>> =
+            with_request_deadline(Duration::from_secs(5), async { Ok(7u32) }).await;
+        assert_eq!(result, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_cancels_abandoned_work_on_expiry() {
+        let started = Arc::new(AtomicU32::new(0));
+        let started_clone = started.clone();
+        let completed = Arc::new(AtomicU32::new(0));
+        let completed_clone = completed.clone();
+
+        let result: Result<(), DeadlineError<&str>> = with_request_deadline(
+            Duration::from_millis(20),
+            async move {
+                started_clone.fetch_add(1, Ordering::SeqCst);
+                sleep(Duration::from_secs(5)).await;
+                completed_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(DeadlineError::Deadline(_))));
+        assert_eq!(started.load(Ordering::SeqCst), 1, "work should have started");
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            0,
+            "abandoned work must be cancelled, not completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_does_not_poll_when_budget_exhausted() {
+        let polled = Arc::new(AtomicU32::new(0));
+        let polled_clone = polled.clone();
+
+        let result: Result<(), DeadlineError<&str>> = with_request_deadline(
+            Duration::ZERO,
+            async move {
+                polled_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(DeadlineError::Deadline(_))));
+        assert_eq!(polled.load(Ordering::SeqCst), 0, "query must not start");
+    }
+
+    #[tokio::test]
+    async fn with_request_deadline_preserves_operation_errors() {
+        let result: Result<(), DeadlineError<&str>> =
+            with_request_deadline(Duration::from_secs(5), async { Err("boom") }).await;
+        assert_eq!(result, Err(DeadlineError::Operation("boom")));
     }
 }

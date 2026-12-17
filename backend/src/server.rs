@@ -52,6 +52,127 @@ const STARTUP_GRACE: Duration = Duration::from_secs(10);
 /// Process start time, used to enforce the startup grace period.
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
+// ── Runtime configuration manifest ───────────────────────────────────────────
+
+/// A single optional integration that may be degraded at runtime.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DegradedIntegration {
+    /// Stable identifier of the integration (e.g. `redis`, `price_cache`).
+    pub name: &'static str,
+    /// Machine-readable degradation reason.
+    pub reason: &'static str,
+    /// Whether the service refuses to start when this integration is missing.
+    pub required: bool,
+}
+
+/// Validated, secret-free snapshot of the runtime configuration.
+///
+/// This is what operators see on `/config-manifest` and what is embedded in
+/// the `/health` and `/readiness` payloads. It deliberately contains **no**
+/// secrets: URLs are reduced to their scheme/host, credentials are never
+/// included, and only boolean/enum facts about feature gates are exposed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RuntimeConfigManifest {
+    /// Active profile (`development`, `staging`, `production`, ...).
+    pub profile: String,
+    /// Service version.
+    pub version: &'static str,
+    /// Integrations that must be healthy for the service to be considered up.
+    pub required_integrations: Vec<&'static str>,
+    /// Integrations that are optional and may degrade.
+    pub optional_integrations: Vec<&'static str>,
+    /// Feature gates and their effective state.
+    pub feature_gates: serde_json::Value,
+    /// Whether the contract identity check passed (mutations enabled).
+    pub contract_identity_verified: bool,
+    /// Whether mutations are currently disabled.
+    pub mutations_disabled: bool,
+    /// Optional integrations currently degraded, with explicit reasons.
+    pub degraded: Vec<DegradedIntegration>,
+    /// Whether the manifest itself passed production validation.
+    pub validation_ok: bool,
+    /// Validation problems (never contain secret values).
+    pub validation_errors: Vec<String>,
+}
+
+/// Reduce a connection URL to a secret-free `scheme://host` form.
+///
+/// Any userinfo (`user:pass@`), path, query, or fragment is stripped so that
+/// credentials embedded in a URL can never leak through the manifest.
+fn redact_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<unset>".to_string();
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => return "<redacted>".to_string(),
+    };
+    // Drop any userinfo component.
+    let host_part = match rest.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => rest,
+    };
+    // Drop path/query/fragment.
+    let host = host_part
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(host_part);
+    if host.is_empty() {
+        format!("{scheme}://<redacted>")
+    } else {
+        format!("{scheme}://{host}")
+    }
+}
+
+/// Build the validated runtime configuration manifest for `config`.
+///
+/// `degraded` carries the optional integrations that are currently known to
+/// be unavailable (for example Redis when `PREDIFI_REDIS_REQUIRED=false`).
+pub fn build_runtime_manifest(
+    config: &Config,
+    degraded: Vec<DegradedIntegration>,
+) -> RuntimeConfigManifest {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let identity_status = config.verify_contract_identity(now_unix);
+
+    let mut required_integrations: Vec<&'static str> = vec!["db", "rpc"];
+    if config.redis_required {
+        required_integrations.push("redis");
+    }
+
+    let mut optional_integrations: Vec<&'static str> = Vec::new();
+    if !config.redis_required {
+        optional_integrations.push("redis");
+    }
+    optional_integrations.push("price_cache");
+
+    let validation_errors = config.validate().err().map(|e| vec![e]).unwrap_or_default();
+
+    RuntimeConfigManifest {
+        profile: config.profile_name().to_string(),
+        version: env!("CARGO_PKG_VERSION"),
+        required_integrations,
+        optional_integrations,
+        feature_gates: json!({
+            "redis_required": config.redis_required,
+            "rate_limit_enabled": config.rate_limit_enabled,
+            "metrics_enabled": true,
+            "contract_identity_enforced": true,
+            "rpc_url": redact_url(&config.stellar_rpc_url),
+            "redis_url": redact_url(&config.redis_url),
+        }),
+        contract_identity_verified: identity_status.is_verified(),
+        mutations_disabled: identity_status.mutations_disabled(),
+        degraded,
+        validation_ok: validation_errors.is_empty(),
+        validation_errors,
+    }
+}
+
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
 async fn live() -> axum::response::Response {
@@ -88,6 +209,7 @@ async fn health(State(state): State<crate::routes::v1::AppState>) -> axum::respo
         }
     } else {
         db_status = "not_configured";
+        all_healthy = false;
     }
 
     let mut rpc_status = "ok";
@@ -114,16 +236,27 @@ async fn health(State(state): State<crate::routes::v1::AppState>) -> axum::respo
         all_healthy = false;
     }
 
+    let degraded = degraded_from_statuses(
+        &state.config,
+        db_status,
+        redis_status,
+        price_cache_status,
+    );
+    let manifest = build_runtime_manifest(&state.config, degraded);
+
     let body = json!({
         "status": if all_healthy { "ok" } else { "error" },
         "service": "predifi-backend",
         "version": env!("CARGO_PKG_VERSION"),
+        "profile": manifest.profile,
         "dependencies": {
             "db": db_status,
             "rpc": rpc_status,
             "redis": redis_status,
             "price_cache": price_cache_status
         },
+        "degraded": manifest.degraded,
+        "manifest": manifest,
     });
 
     if all_healthy {
@@ -176,10 +309,21 @@ async fn ready(State(state): State<crate::routes::v1::AppState>) -> axum::respon
         ready = false;
     }
 
+    let degraded = degraded_from_statuses(
+        &state.config,
+        db_status,
+        redis_status,
+        price_cache_status,
+    );
+    let manifest = build_runtime_manifest(&state.config, degraded);
+
     let body = json!({
         "status": if ready { "ready" } else { "not_ready" },
+        "profile": manifest.profile,
         "dependencies": { "db": db_status, "redis": redis_status, "price_cache": price_cache_status },
-        "errors":       { "db": db_error, "redis": redis_error,   "price_cache": price_cache_error  }
+        "errors":       { "db": db_error, "redis": redis_error,   "price_cache": price_cache_error  },
+        "degraded": manifest.degraded,
+        "manifest": manifest,
     });
 
     if ready {
@@ -251,10 +395,21 @@ async fn readiness(State(state): State<crate::routes::v1::AppState>) -> axum::re
 
     let ready = db_status == "ok" && redis_status == "ok" && price_cache_status == "ok";
 
+    let degraded = degraded_from_statuses(
+        &state.config,
+        db_status,
+        redis_status,
+        price_cache_status,
+    );
+    let manifest = build_runtime_manifest(&state.config, degraded);
+
     let body = json!({
         "status": if ready { "ready" } else { "not_ready" },
+        "profile": manifest.profile,
         "dependencies": { "db": db_status, "redis": redis_status, "price_cache": price_cache_status },
-        "errors":       { "db": db_error, "redis": redis_error,   "price_cache": price_cache_error  }
+        "errors":       { "db": db_error, "redis": redis_error,   "price_cache": price_cache_error  },
+        "degraded": manifest.degraded,
+        "manifest": manifest,
     });
 
     if ready {
@@ -262,6 +417,103 @@ async fn readiness(State(state): State<crate::routes::v1::AppState>) -> axum::re
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
     }
+}
+
+/// Derive the explicit list of degraded optional integrations from the
+/// per-dependency statuses reported by the health probes.
+fn degraded_from_statuses(
+    config: &Config,
+    db_status: &str,
+    redis_status: &str,
+    price_cache_status: &str,
+) -> Vec<DegradedIntegration> {
+    let mut degraded = Vec::new();
+
+    if !config.redis_required && redis_status != "ok" {
+        degraded.push(DegradedIntegration {
+            name: "redis",
+            reason: match redis_status {
+                "not_configured" => "not_configured",
+                "timeout" => "timeout",
+                _ => "unreachable",
+            },
+            required: false,
+        });
+    }
+
+    if price_cache_status != "ok" {
+        degraded.push(DegradedIntegration {
+            name: "price_cache",
+            reason: "not_ready",
+            required: false,
+        });
+    }
+
+    // The database is a required integration; surface it explicitly too so
+    // operators see the full picture rather than only optional services.
+    if db_status != "ok" {
+        degraded.push(DegradedIntegration {
+            name: "db",
+            reason: match db_status {
+                "not_configured" => "not_configured",
+                "timeout" => "timeout",
+                _ => "unreachable",
+            },
+            required: true,
+        });
+    }
+
+    degraded
+}
+
+/// Diagnostic endpoint exposing the validated, secret-free runtime
+/// configuration manifest: active profile, required/optional integrations,
+/// feature gates, and any currently degraded optional services.
+async fn config_manifest(
+    State(state): State<crate::routes::v1::AppState>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+
+    let redis_status = if !state.redis.is_available() {
+        "not_configured"
+    } else if state.redis.ping().await {
+        "ok"
+    } else {
+        "unreachable"
+    };
+    let price_cache_status = if state.cache.snapshot().is_empty() {
+        "not_ready"
+    } else {
+        "ok"
+    };
+    let db_status = match &state.db {
+        Some(db) => match tokio::time::timeout(
+            READINESS_DEPENDENCY_TIMEOUT,
+            sqlx::query("SELECT 1").execute(db),
+        )
+        .await
+        {
+            Ok(Ok(_)) => "ok",
+            Ok(Err(_)) => "unreachable",
+            Err(_) => "timeout",
+        },
+        None => "not_configured",
+    };
+
+    let degraded = degraded_from_statuses(
+        &state.config,
+        db_status,
+        redis_status,
+        price_cache_status,
+    );
+    let manifest = build_runtime_manifest(&state.config, degraded);
+
+    let code = if manifest.validation_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(manifest)).into_response()
 }
 
 async fn root() -> Json<serde_json::Value> {
@@ -418,6 +670,7 @@ pub fn build_router_with_rate_limit(
         .route("/ready", get(ready))
         .route("/readiness", get(readiness))
         .route("/contract-identity", get(contract_identity))
+        .route("/config-manifest", get(config_manifest))
         .route("/metrics", get(metrics_handler))
         .with_state(state)
         .nest(
@@ -473,6 +726,7 @@ fn build_router_with_db(
         .route("/ready", get(ready))
         .route("/readiness", get(readiness))
         .route("/contract-identity", get(contract_identity))
+        .route("/config-manifest", get(config_manifest))
         .route("/metrics", get(metrics_handler))
         .with_state(state)
         .nest(
@@ -529,6 +783,19 @@ async fn probe_redis_startup(config: &Config, redis: &crate::redis_cache::RedisC
     );
 }
 
+/// Validate the runtime configuration manifest at startup.
+///
+/// Returns `Err` with a secret-free description when the manifest fails
+/// production validation. Callers decide whether to abort startup.
+fn validate_runtime_manifest(config: &Config) -> Result<RuntimeConfigManifest, String> {
+    let manifest = build_runtime_manifest(config, Vec::new());
+    if manifest.validation_ok {
+        Ok(manifest)
+    } else {
+        Err(manifest.validation_errors.join("; "))
+    }
+}
+
 // ── Server entry points ───────────────────────────────────────────────────────
 
 /// Initialise all dependencies, build the router, and start serving.
@@ -559,6 +826,26 @@ where
     // by the maximum replica count exceeding the PostgreSQL connection limit)
     // are already rejected by `Config::validate`, which every entry point
     // calls before reaching this function.
+
+    // Validate the runtime configuration manifest before binding the listener.
+    // A failure here is fatal: production-required values must be present.
+    match validate_runtime_manifest(&config) {
+        Ok(manifest) => {
+            info!(
+                profile = %manifest.profile,
+                required_integrations = ?manifest.required_integrations,
+                optional_integrations = ?manifest.optional_integrations,
+                "runtime configuration manifest validated"
+            );
+        }
+        Err(errors) => {
+            error!(
+                errors = %errors,
+                "runtime configuration manifest validation failed; refusing to start"
+            );
+            std::process::exit(1);
+        }
+    }
 
     // Verify the configured contract identity against the pinned deployment
     // manifest before serving any traffic. A mismatch disables mutations but
@@ -659,136 +946,4 @@ where
     if redis.is_available() {
         info!("Redis cache initialized and available");
     } else {
-        warn!("Redis cache unavailable - running without caching");
-    }
-
-    let app = build_router_with_db(
-        config.clone(),
-        cache,
-        redis,
-        pool.clone(),
-        event_bus,
-        prometheus_metrics,
-    );
-
-    let bind_addr = config.bind_address();
-    let listener = tokio::net::TcpListener::bind(&bind_addr)
-        .await
-        .unwrap_or_else(|error| {
-            error!(address = %bind_addr, error = %error, "failed to bind TCP listener");
-            std::process::exit(1);
-        });
-
-    info!(address = %bind_addr, "backend server listening");
-
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(signal);
-
-    let drain_timeout = Duration::from_secs(config.shutdown_timeout_secs.max(1));
-
-    match tokio::time::timeout(drain_timeout, server).await {
-        Ok(Ok(())) => info!(
-            timeout_secs = drain_timeout.as_secs(),
-            "HTTP server drained in-flight requests cleanly"
-        ),
-        Ok(Err(error)) => {
-            warn!(error = %error, "HTTP server returned an error during shutdown drain")
-        }
-        Err(_) => warn!(
-            component = "http server drain",
-            timeout_secs = drain_timeout.as_secs(),
-            "HTTP drain exceeded shutdown timeout; aborting in-flight handlers"
-        ),
-    }
-
-    // Abort workers before closing the pool so they cannot race it.
-    fetcher_handle.abort();
-    listener_handle.abort();
-    notifications_handle.abort();
-    notification_outbox_handle.abort();
-    revocation_purge_handle.abort();
-
-    // Close the pool after aborting workers.
-    shutdown::with_shutdown_timeout(drain_timeout, "database pool close", pool.close()).await;
-
-    // Flush the OTel batch exporter — must happen after all spans are done.
-    crate::telemetry::shutdown_tracer_provider();
-
-    info!("graceful shutdown complete");
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{Config, DEFAULT_CORS_ORIGINS};
-
-    fn config_with_origins(origins: Vec<&str>) -> Config {
-        let mut cfg = Config::default_for_test();
-        cfg.cors_allowed_origins = origins.into_iter().map(|s| s.to_string()).collect();
-        cfg
-    }
-
-    #[test]
-    fn build_cors_accepts_valid_https_origin() {
-        let cfg = config_with_origins(vec!["https://predifi.app"]);
-        let _layer = build_cors(&cfg);
-    }
-
-    #[test]
-    fn build_cors_default_origins_are_all_valid_header_values() {
-        let cfg = config_with_origins(DEFAULT_CORS_ORIGINS.to_vec());
-        let valid_count = cfg
-            .cors_allowed_origins
-            .iter()
-            .filter(|o| o.parse::<HeaderValue>().is_ok())
-            .count();
-        assert_eq!(
-            valid_count,
-            DEFAULT_CORS_ORIGINS.len(),
-            "every default CORS origin must parse into a valid HeaderValue"
-        );
-    }
-
-    #[test]
-    fn build_cors_accepts_origin_with_port() {
-        let cfg = config_with_origins(vec!["http://localhost:5173"]);
-        let _layer = build_cors(&cfg);
-        assert!("http://localhost:5173".parse::<HeaderValue>().is_ok());
-    }
-
-    #[test]
-    fn build_cors_accepts_multiple_origins() {
-        let cfg = config_with_origins(vec![
-            "https://predifi.app",
-            "https://staging.predifi.app",
-            "http://localhost:3000",
-        ]);
-        let _layer = build_cors(&cfg);
-    }
-
-    #[test]
-    fn build_cors_with_empty_origins_does_not_panic() {
-        let cfg = config_with_origins(vec![]);
-        let _layer = build_cors(&cfg);
-    }
-
-    #[test]
-    fn build_cors_uses_config_origins_not_hardcoded_list() {
-        let cfg_a = config_with_origins(vec!["https://app-a.example.com"]);
-        let cfg_b = config_with_origins(vec!["https://app-b.example.com"]);
-        let _layer_a = build_cors(&cfg_a);
-        let _layer_b = build_cors(&cfg_b);
-        assert_ne!(cfg_a.cors_allowed_origins, cfg_b.cors_allowed_origins);
-    }
-
-    // Contract-identity verification itself (manifest matching, staleness,
-    // mismatch handling) is implemented and tested in `crate::config`
-    // (`ContractIdentityConfig::verify`, `Config::verify_contract_identity`);
-    // this module only wires that status into the `/contract-identity`
-    // diagnostic route, so it has no duplicate coverage here.
-}
+        warn!("Redis cache unavailable - running without caching
