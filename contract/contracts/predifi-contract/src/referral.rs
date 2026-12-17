@@ -196,4 +196,66 @@ impl PredifiContract {
             .get(&DataKey::ReferralMinVolumeBps)
             .unwrap_or(0i128)
     }
+
+    // ── Issue #414: Referral accrual reversal / settlement on emergency cancel ──
+
+    /// Accrue a referral fee amount for `(referrer, pool_id)`.
+    ///
+    /// Referral fees are not paid out at prediction placement time; they are
+    /// accrued here and settled (or reversed) when the pool is resolved or
+    /// emergency-cancelled.  The accrued amount is tracked per
+    /// `(referrer, pool_id)` so that an emergency cancellation can reverse the
+    /// exact amount that was reserved for the referrer, keeping escrow
+    /// conservation atomic across all participants.
+    pub fn accrue_referral_fee(env: &Env, referrer: &Address, pool_id: u64, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let key = DataKey::ReferralAccrued(referrer.clone(), pool_id);
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&key, &(current.saturating_add(amount)));
+        Self::extend_persistent(env, &key);
+    }
+
+    /// Return the total referral fee accrued for `(referrer, pool_id)` and not
+    /// yet settled or reversed.
+    pub fn get_accrued_referral_fee(env: Env, referrer: Address, pool_id: u64) -> i128 {
+        let key = DataKey::ReferralAccrued(referrer, pool_id);
+        let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if env.storage().persistent().has(&key) {
+            Self::extend_persistent(&env, &key);
+        }
+        amount
+    }
+
+    /// Settle (pay out) accrued referral fees for a referrer on a resolved pool.
+    ///
+    /// Returns the amount settled and clears the accrual entry.  The caller is
+    /// responsible for transferring the returned amount to the referrer and for
+    /// including it in the conservation accounting.
+    pub fn settle_referral_fee(env: &Env, referrer: &Address, pool_id: u64) -> i128 {
+        let key = DataKey::ReferralAccrued(referrer.clone(), pool_id);
+        let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > 0 {
+            env.storage().persistent().remove(&key);
+        }
+        amount
+    }
+
+    /// Reverse accrued referral fees for a referrer on an emergency-cancelled
+    /// pool.
+    ///
+    /// Returns the amount reversed (i.e. the amount that must be returned to
+    /// the escrow pool so that it can be refunded to predictors) and clears the
+    /// accrual entry.  Reversal is idempotent: a second call returns `0`.
+    pub fn reverse_referral_fee(env: &Env, referrer: &Address, pool_id: u64) -> i128 {
+        let key = DataKey::ReferralAccrued(referrer.clone(), pool_id);
+        let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > 0 {
+            env.storage().persistent().remove(&key);
+        }
+        amount
+    }
 }

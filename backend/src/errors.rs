@@ -112,6 +112,21 @@ pub enum AppError {
     DiscussionBodyTooLarge,
     /// The parent comment of a discussion reply has been deleted (#299).
     DiscussionParentDeleted,
+    /// A claim was submitted after the claim deadline (including any approved
+    /// outage extension) had elapsed (#410).
+    ClaimDeadlineExpired,
+    /// An outage extension request was malformed, out of range, or not
+    /// permitted for the current claim state (#410).
+    InvalidOutageExtension(String),
+    /// A residual-funds sweep was attempted without an explicit governance
+    /// authorization for the target claim (#410).
+    ResidualSweepNotAuthorized,
+    /// Emergency cancellation could not atomically compensate all participants
+    /// (refund, fee, referral) and was rolled back (#414).
+    EmergencyCancellationCompensationFailed(String),
+    /// The deployed contract artifact does not match the published capability
+    /// registry version or code hash (#416).
+    CapabilityRegistryMismatch(String),
     ServiceUnavailable(String),
     Internal(String),
 }
@@ -151,6 +166,15 @@ impl fmt::Display for AppError {
             AppError::DiscussionDepthExceeded => write!(f, "discussion depth exceeded"),
             AppError::DiscussionBodyTooLarge => write!(f, "discussion body too large"),
             AppError::DiscussionParentDeleted => write!(f, "discussion parent deleted"),
+            AppError::ClaimDeadlineExpired => write!(f, "claim deadline expired"),
+            AppError::InvalidOutageExtension(msg) => write!(f, "invalid outage extension: {}", msg),
+            AppError::ResidualSweepNotAuthorized => write!(f, "residual sweep not authorized"),
+            AppError::EmergencyCancellationCompensationFailed(msg) => {
+                write!(f, "emergency cancellation compensation failed: {}", msg)
+            }
+            AppError::CapabilityRegistryMismatch(msg) => {
+                write!(f, "capability registry mismatch: {}", msg)
+            }
             AppError::Internal(msg) => write!(f, "internal error: {}", msg),
         }
     }
@@ -190,6 +214,16 @@ impl AppError {
             AppError::DiscussionDepthExceeded => (S::UNPROCESSABLE_ENTITY, c::DISCUSSION_DEPTH_EXCEEDED),
             AppError::DiscussionBodyTooLarge => (S::PAYLOAD_TOO_LARGE, c::DISCUSSION_BODY_TOO_LARGE),
             AppError::DiscussionParentDeleted => (S::CONFLICT, c::DISCUSSION_PARENT_DELETED),
+            AppError::ClaimDeadlineExpired => (S::CONFLICT, c::CLAIM_DEADLINE_EXPIRED),
+            AppError::InvalidOutageExtension(_) => (S::BAD_REQUEST, c::INVALID_OUTAGE_EXTENSION),
+            AppError::ResidualSweepNotAuthorized => (S::FORBIDDEN, c::RESIDUAL_SWEEP_NOT_AUTHORIZED),
+            AppError::EmergencyCancellationCompensationFailed(_) => (
+                S::INTERNAL_SERVER_ERROR,
+                c::EMERGENCY_CANCELLATION_COMPENSATION_FAILED,
+            ),
+            AppError::CapabilityRegistryMismatch(_) => {
+                (S::CONFLICT, c::CAPABILITY_REGISTRY_MISMATCH)
+            }
             AppError::ServiceUnavailable(_) => (S::SERVICE_UNAVAILABLE, c::SERVICE_UNAVAILABLE),
             AppError::Internal(_) => (S::INTERNAL_SERVER_ERROR, c::INTERNAL_ERROR),
         }
@@ -303,6 +337,9 @@ impl axum::response::IntoResponse for AppError {
             | AppError::UpstreamTimeout(msg)
             | AppError::StalePoolState(msg)
             | AppError::UnsupportedPoolState(msg)
+            | AppError::InvalidOutageExtension(msg)
+            | AppError::EmergencyCancellationCompensationFailed(msg)
+            | AppError::CapabilityRegistryMismatch(msg)
             | AppError::ServiceUnavailable(msg)
             | AppError::Internal(msg) => ApiResponse::<()>::error(status, code, msg).into_response(),
             AppError::StepUpRequired(step_up) => {
@@ -351,7 +388,9 @@ impl axum::response::IntoResponse for AppError {
             | AppError::WalletRotationRequired
             | AppError::DiscussionDepthExceeded
             | AppError::DiscussionBodyTooLarge
-            | AppError::DiscussionParentDeleted => {
+            | AppError::DiscussionParentDeleted
+            | AppError::ClaimDeadlineExpired
+            | AppError::ResidualSweepNotAuthorized => {
                 ApiResponse::<()>::error(status, code, crate::response::safe_message(code))
                     .into_response()
             }

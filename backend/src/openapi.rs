@@ -16,8 +16,8 @@ use crate::{
         PortfolioExposureRow,
     },
     routes::{
-        activity, claims, content_reports, editorial_collections, feedback, participation_stats,
-        portfolio,
+        activity, capabilities, claims, content_reports, editorial_collections, feedback,
+        participation_stats, portfolio,
     },
 };
 
@@ -65,6 +65,7 @@ impl Modify for SecurityAddon {
         content_reports::get_content_report_status,
         content_reports::submit_content_report_appeal,
         participation_stats::get_participation_statistics,
+        capabilities::get_capability_registry,
     ),
     components(
         schemas(
@@ -111,6 +112,15 @@ impl Modify for SecurityAddon {
             participation_stats::ParticipationStatistics,
             participation_stats::ParticipationStatisticsQuery,
             participation_stats::ParticipationAggregate,
+            capabilities::CapabilityRegistry,
+            capabilities::CapabilityEntryPoint,
+            capabilities::CapabilityLimits,
+            capabilities::CapabilityFeature,
+            capabilities::CapabilityOutcome,
+            capabilities::CapabilityClaimDeadline,
+            capabilities::CapabilityResidualSweep,
+            capabilities::CapabilityEmergencyCancellation,
+            capabilities::CapabilityCompensation,
         )
     ),
     modifiers(&SecurityAddon),
@@ -124,6 +134,7 @@ impl Modify for SecurityAddon {
         (name = "Feedback", description = "Opt-in structured product feedback submissions"),
         (name = "Content Reports", description = "Content report and appeal workflow endpoints"),
         (name = "Participation Statistics", description = "Opt-in thresholded aggregate participation statistics"),
+        (name = "Capabilities", description = "Versioned contract capability registry for integrations"),
     )
 )]
 pub struct ApiDoc;

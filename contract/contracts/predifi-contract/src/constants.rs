@@ -906,6 +906,245 @@ pub const MAX_CHALLENGE_WINDOW: u64 = 604_800;
 pub const MAX_EVIDENCE_URI_LEN: u32 = 512;
 
 // ═══════════════════════════════════════════════════════════════════════════
+// CLAIM EXPIRY & UNCLAIMED-FUNDS DISPOSITION  (issue #410)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ## Claim deadline
+//
+// A resolved pool's payouts are claimable only until `resolved_at +
+// claim_deadline_seconds`. The deadline is a *hard* bound: once it passes,
+// `claim` (and `claim_winnings_batch`) MUST reject with a typed
+// `ClaimWindowExpired` error rather than silently paying out, so that the
+// residual-funds disposition below is deterministic and auditable.
+//
+// ## Outage extensions
+//
+// Network outages, oracle stalls, or governance freezes can make it impossible
+// for users to claim within the nominal window. Governance may therefore grant
+// a bounded extension (never more than `MAX_CLAIM_DEADLINE_EXTENSION_SECONDS`
+// in total per pool) via an explicit, event-emitting governance call. The
+// extension is additive to the deadline and MUST be recorded in pool state so
+// that off-chain indexers can reconstruct the effective deadline.
+//
+// ## Residual-funds disposition
+//
+// Any escrow that remains unclaimed after the effective deadline is *not*
+// silently burned or left in limbo. It is swept to an explicit sink selected
+// by governance (`ResidualFundsSink`), and the sweep MUST emit an event
+// carrying the swept amount so that the conservation proof
+//
+//     escrowed_total == sum(claimed) + swept_residual
+//
+// can be verified from the event log alone. The default sink is the protocol
+// treasury; governance may change it only through the timelocked config path.
+
+/// Default claim deadline after resolution, in seconds (30 days).
+///
+/// **Units:** Seconds
+/// **Value:** 2,592,000 seconds (30 days)
+///
+/// **Rationale:** Matches the default `Config.claim_window_seconds` and
+/// `RETENTION_CLAIM_WINDOW` so that the on-chain deadline, the storage
+/// retention window, and the documented promise to users all agree. Thirty
+/// days is long enough for inactive users and wallet recovery while keeping
+/// the period during which escrow is locked bounded.
+///
+/// **Impact of changes:**
+/// - Increasing this value lengthens the guaranteed claim window but delays
+///   the residual-funds sweep and extends storage rent on resolved pools.
+/// - Decreasing this value shortens the window and risks users losing access
+///   to their funds if they claim late.
+/// - Must be `<= RETENTION_CLAIM_WINDOW` so that claimable state is never
+///   archived before the deadline elapses.
+///
+/// **Used for:** Computing the default per-pool claim deadline at resolution.
+pub const DEFAULT_CLAIM_DEADLINE_SECONDS: u64 = RETENTION_CLAIM_WINDOW;
+
+/// Maximum total outage extension that governance may grant to a single pool's
+/// claim deadline, in seconds (30 days).
+///
+/// **Units:** Seconds
+/// **Value:** 2,592,000 seconds (30 days)
+///
+/// **Rationale:** Extensions exist to absorb genuine outages, not to
+/// indefinitely postpone settlement. Capping the *cumulative* extension per
+/// pool at 30 days bounds how long escrow can remain locked while still
+/// covering realistic outage scenarios (multi-day network or oracle stalls).
+/// The cap is enforced on the sum of all extensions granted to a pool, so
+/// repeated governance calls cannot bypass it.
+///
+/// **Impact of changes:**
+/// - Increasing this value allows longer outage coverage but extends the
+///   worst-case lock-up of unclaimed escrow.
+/// - Decreasing this value tightens the lock-up bound but may be insufficient
+///   for prolonged outages.
+/// - Must be greater than zero; a zero cap would make extensions impossible.
+///
+/// **Used for:** Validating cumulative claim-deadline extensions in the
+/// governance extension entry point.
+pub const MAX_CLAIM_DEADLINE_EXTENSION_SECONDS: u64 = 2_592_000;
+
+/// Default residual-funds sink used when unclaimed escrow is swept after the
+/// claim deadline.
+///
+/// **Units:** Enum discriminant (dimensionless)
+/// **Value:** `ResidualFundsSink::Treasury` (0)
+///
+/// **Rationale:** Unclaimed funds must have a single, explicit destination so
+/// that the conservation proof is checkable. The protocol treasury is the
+/// default because it is already governed, already receives protocol fees, and
+/// requires no additional trust assumption. Governance may select a different
+/// sink (e.g. a burn address or a community pool) only through the timelocked
+/// configuration path, and every sweep emits the chosen sink in its event.
+///
+/// **Impact of changes:**
+/// - Changing the default alters where residual funds go for pools that do
+///   not override the sink; this is a governance-visible economic change.
+/// - Must remain a valid `ResidualFundsSink` discriminant.
+///
+/// **Used for:** Initialising the residual-funds sink in contract config.
+pub const DEFAULT_RESIDUAL_FUNDS_SINK: u32 = 0;
+
+/// Maximum number of residual-funds sweeps processed in a single
+/// `sweep_unclaimed_funds` invocation.
+///
+/// **Units:** Count (dimensionless)
+/// **Value:** 10 pools
+///
+/// **Rationale:** Each sweep performs a persistent read of the pool, a token
+/// transfer to the sink, and a persistent write recording the sweep. Bounding
+/// the batch keeps the worst-case CPU and memory cost comfortably inside
+/// Soroban's per-transaction budget, mirroring the reasoning behind
+/// `MAX_BATCH_CLAIM_SIZE`. Because the invocation is atomic, an oversized
+/// batch is rejected up front rather than failing mid-way.
+///
+/// **Impact of changes:**
+/// - Increasing this value raises per-transaction cost and the worst-case
+///   number of token transfers; re-run the sweep benchmark before changing.
+/// - Decreasing this value forces operators to submit more transactions.
+///
+/// **Used for:** Rejecting oversized sweep batches before any transfer occurs.
+pub const MAX_RESIDUAL_SWEEP_BATCH_SIZE: u32 = 10;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CAPABILITY REGISTRY  (issue #416)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ## Purpose
+//
+// Integrators need to discover, from the deployed contract itself, which
+// versioned entry points exist, what the enforced limits are, and which
+// optional features are enabled — without guessing from documentation that may
+// drift from the release artifact. `get_capability_registry` returns a
+// structured descriptor built from these constants plus the compiled-in
+// `CONTRACT_VERSION`.
+//
+// ## Mismatch rejection
+//
+// The registry embeds `CAPABILITY_REGISTRY_SCHEMA_VERSION` and the compiled
+// `CONTRACT_VERSION`. Integrators that pin an expected schema version MUST
+// reject a deployed contract whose reported schema version differs, so that a
+// stale or unexpected deployment can never be mistaken for the audited one.
+// The registry is derived from the exact release artifact (constants compiled
+// into the WASM), never from mutable storage, so it cannot be spoofed by a
+// configuration change.
+
+/// Schema version of the capability registry payload.
+///
+/// **Units:** Version number (dimensionless)
+/// **Value:** 1
+///
+/// **Rationale:** The registry is a machine-readable contract between the
+/// deployed WASM and integrators. Versioning the schema lets clients detect
+/// breaking shape changes (renamed/removed fields, changed semantics) and
+/// reject mismatched deployments instead of mis-parsing them. Additive changes
+/// (new optional fields) do not require a bump.
+///
+/// **Impact of changes:**
+/// - Must be incremented for any breaking change to the registry payload.
+/// - Must NOT be incremented for additive changes.
+/// - Should not be decremented (versions are monotonic).
+/// - Changing this without updating the reference docs and registry tests
+///   will fail CI.
+///
+/// **Used for:** Signalling the registry schema version to integrators and
+/// gating mismatch rejection.
+pub const CAPABILITY_REGISTRY_SCHEMA_VERSION: u32 = 1;
+
+/// Bitmask of optional protocol features reported by the capability registry.
+///
+/// **Units:** Bitmask flag (dimensionless)
+/// **Value:** `CAPABILITY_FEATURE_CLAIM_EXPIRY | CAPABILITY_FEATURE_CAPABILITY_REGISTRY`
+///
+/// **Rationale:** Integrators must be able to feature-detect optional
+/// behaviour (claim deadlines, residual sweeps, batch claims, pause matrix)
+/// before calling the corresponding entry points. Encoding features as a
+/// bitmask keeps the registry payload compact and forward-compatible: new
+/// features set new bits without changing the schema version, and clients
+/// ignore bits they do not recognise.
+///
+/// **Impact of changes:**
+/// - Adding a feature sets a new bit; existing bits must never be reused or
+///   renumbered, as clients may have cached the mapping.
+/// - Removing a feature requires a schema version bump.
+///
+/// **Used for:** Advertising enabled optional features in the registry.
+pub const CAPABILITY_FEATURE_FLAGS: u32 = CAPABILITY_FEATURE_CLAIM_EXPIRY
+    | CAPABILITY_FEATURE_CAPABILITY_REGISTRY
+    | CAPABILITY_FEATURE_RESIDUAL_SWEEP
+    | CAPABILITY_FEATURE_BATCH_CLAIM
+    | CAPABILITY_FEATURE_PAUSE_MATRIX;
+
+/// Feature bit: claim deadlines and unclaimed-funds disposition are enforced.
+///
+/// **Units:** Bitmask flag (dimensionless)
+/// **Value:** 1 << 0
+///
+/// **Rationale:** Lets integrators know that `claim` enforces a hard deadline
+/// and that unclaimed escrow is swept to a governed sink, so clients can warn
+/// users before the deadline and surface the sweep in their UI.
+pub const CAPABILITY_FEATURE_CLAIM_EXPIRY: u32 = 1 << 0;
+
+/// Feature bit: the capability registry entry point is available.
+///
+/// **Units:** Bitmask flag (dimensionless)
+/// **Value:** 1 << 1
+///
+/// **Rationale:** Allows clients to distinguish a deployment that exposes
+/// `get_capability_registry` from an older one that does not, so they can fall
+/// back to static configuration instead of failing on a missing entry point.
+pub const CAPABILITY_FEATURE_CAPABILITY_REGISTRY: u32 = 1 << 1;
+
+/// Feature bit: residual-funds sweeps after the claim deadline are supported.
+///
+/// **Units:** Bitmask flag (dimensionless)
+/// **Value:** 1 << 2
+///
+/// **Rationale:** Signals that governance can sweep expired unclaimed escrow
+/// to the configured sink, and that sweep events carry the amounts needed for
+/// the conservation proof.
+pub const CAPABILITY_FEATURE_RESIDUAL_SWEEP: u32 = 1 << 2;
+
+/// Feature bit: batched claims (`batch_claim`) are supported.
+///
+/// **Units:** Bitmask flag (dimensionless)
+/// **Value:** 1 << 3
+///
+/// **Rationale:** Lets clients choose between single and batched claim paths
+/// based on what the deployed artifact actually supports.
+pub const CAPABILITY_FEATURE_BATCH_CLAIM: u32 = 1 << 3;
+
+/// Feature bit: the granular pause operation matrix is enforced.
+///
+/// **Units:** Bitmask flag (dimensionless)
+/// **Value:** 1 << 4
+///
+/// **Rationale:** Integrators can detect whether pausing is per-operation
+/// (create/predict/resolve) or global, and whether safe exits remain
+/// unpausable, before constructing their transaction flows.
+pub const CAPABILITY_FEATURE_PAUSE_MATRIX: u32 = 1 << 4;
+
+// ═══════════════════════════════════════════════════════════════════════════
 // LIQUIDITY SHARE ACCOUNTING CONSTANTS
 // ═══════════════════════════════════════════════════════════════════════════
 //
@@ -1326,6 +1565,61 @@ mod tests {
     #[test]
     fn test_liquidity_quote_staleness_is_positive() {
         assert!(LIQUIDITY_QUOTE_STALENESS_SECONDS > 0);
+    }
+
+    #[test]
+    fn test_claim_deadline_defaults_match_retention_window() {
+        // The on-chain claim deadline must never outlive the storage retention
+        // window, otherwise claimable state could be archived before expiry.
+        assert_eq!(DEFAULT_CLAIM_DEADLINE_SECONDS, RETENTION_CLAIM_WINDOW);
+        assert!(DEFAULT_CLAIM_DEADLINE_SECONDS > 0);
+    }
+
+    #[test]
+    fn test_claim_deadline_extension_is_bounded() {
+        assert!(MAX_CLAIM_DEADLINE_EXTENSION_SECONDS > 0);
+        // Extensions must not be able to extend the lock-up indefinitely.
+        assert!(MAX_CLAIM_DEADLINE_EXTENSION_SECONDS <= 90 * DAY_IN_LEDGERS as u64 * 5);
+    }
+
+    #[test]
+    fn test_residual_sweep_batch_is_bounded() {
+        assert!(MAX_RESIDUAL_SWEEP_BATCH_SIZE > 0);
+        assert!(MAX_RESIDUAL_SWEEP_BATCH_SIZE <= MAX_BATCH_CLAIM_SIZE);
+    }
+
+    #[test]
+    fn test_capability_feature_bits_are_distinct() {
+        let bits = [
+            CAPABILITY_FEATURE_CLAIM_EXPIRY,
+            CAPABILITY_FEATURE_CAPABILITY_REGISTRY,
+            CAPABILITY_FEATURE_RESIDUAL_SWEEP,
+            CAPABILITY_FEATURE_BATCH_CLAIM,
+            CAPABILITY_FEATURE_PAUSE_MATRIX,
+        ];
+        for (i, a) in bits.iter().enumerate() {
+            assert!(*a > 0);
+            for b in bits.iter().skip(i + 1) {
+                assert_eq!(a & b, 0, "feature bits must be distinct");
+            }
+        }
+    }
+
+    #[test]
+    fn test_capability_feature_flags_include_all_known_features() {
+        assert_eq!(
+            CAPABILITY_FEATURE_FLAGS,
+            CAPABILITY_FEATURE_CLAIM_EXPIRY
+                | CAPABILITY_FEATURE_CAPABILITY_REGISTRY
+                | CAPABILITY_FEATURE_RESIDUAL_SWEEP
+                | CAPABILITY_FEATURE_BATCH_CLAIM
+                | CAPABILITY_FEATURE_PAUSE_MATRIX
+        );
+    }
+
+    #[test]
+    fn test_capability_registry_schema_version_is_positive() {
+        assert!(CAPABILITY_REGISTRY_SCHEMA_VERSION > 0);
     }
 
     #[test]
