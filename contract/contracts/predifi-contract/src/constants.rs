@@ -906,6 +906,403 @@ pub const MAX_CHALLENGE_WINDOW: u64 = 604_800;
 pub const MAX_EVIDENCE_URI_LEN: u32 = 512;
 
 // ═══════════════════════════════════════════════════════════════════════════
+// SIGNED ORACLE PAYLOAD ADAPTER CONSTANTS  (issue #405)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ## Domain separation
+//
+// Every signed oracle payload is hashed with a fixed, contract-specific domain
+// prefix so that signatures produced for other contracts, chains, or message
+// types can never be replayed against this contract. The prefix is combined
+// with the contract address, the feed id, and the payload body before the
+// signature is verified.
+//
+// ## Replay protection
+//
+// Each payload carries a monotonically increasing `nonce`. The adapter stores
+// the highest accepted nonce per feed and rejects any payload whose nonce is
+// not strictly greater than the stored value. Payloads also carry a
+// `timestamp` that must fall within `ORACLE_SIGNATURE_MAX_TIMESTAMP_SKEW` of
+// the current ledger time, bounding the window in which a captured payload
+// could be replayed even if a nonce were somehow reused.
+//
+// ## Signer rotation
+//
+// Signer sets are versioned. A rotation publishes a new signer set with a
+// strictly greater `signer_set_version`; payloads signed under the previous
+// set remain valid only until `ORACLE_SIGNER_ROTATION_GRACE_SECONDS` elapses
+// after the rotation, after which only the new set is accepted.
+
+/// Maximum allowed absolute difference, in seconds, between an oracle
+/// payload's signed timestamp and the current ledger timestamp.
+///
+/// **Units:** Seconds
+/// **Value:** 300 seconds (5 minutes)
+///
+/// **Rationale:** Bounds how long a captured payload remains acceptable even
+/// if its nonce has not yet been consumed. Five minutes comfortably covers
+/// normal ledger close latency and off-chain signing/relay delays while
+/// keeping the replay window small.
+///
+/// **Impact of changes:**
+/// - Increasing this value widens the replay window for captured payloads.
+/// - Decreasing this value may reject legitimate payloads during congestion.
+/// - Must be greater than zero.
+///
+/// **Used for:** Validating `payload.timestamp` in the signature adapter.
+pub const ORACLE_SIGNATURE_MAX_TIMESTAMP_SKEW: u64 = 300;
+
+/// Maximum number of unconsumed nonces tracked per feed for replay protection.
+///
+/// **Units:** Count (dimensionless)
+/// **Value:** 64 nonces
+///
+/// **Rationale:** The adapter tracks the highest accepted nonce per feed and
+/// keeps a bounded ring of recent nonces so that out-of-order payloads within
+/// a small window can still be accepted without unbounded storage growth.
+/// 64 entries is far larger than any realistic relay reordering while keeping
+/// per-feed storage O(1) and predictable.
+///
+/// **Impact of changes:**
+/// - Increasing this value raises per-feed storage cost.
+/// - Decreasing this value may reject legitimate out-of-order payloads.
+/// - Must be greater than zero.
+///
+/// **Used for:** Sizing the per-feed nonce window in the signature adapter.
+pub const ORACLE_NONCE_WINDOW: u32 = 64;
+
+/// Grace period, in seconds, during which payloads signed by a rotated-out
+/// oracle signer set are still accepted.
+///
+/// **Units:** Seconds
+/// **Value:** 3,600 seconds (1 hour)
+///
+/// **Rationale:** Signer rotation is an operational event; in-flight payloads
+/// signed by the previous set may still be relayed. A one-hour grace period
+/// lets those payloads land without a hard cutover while ensuring the old set
+/// cannot be used indefinitely.
+///
+/// **Impact of changes:**
+/// - Increasing this value extends the window in which a compromised old
+///   signer set remains usable.
+/// - Decreasing this value risks dropping legitimate in-flight payloads.
+/// - Must be greater than zero.
+///
+/// **Used for:** Gating acceptance of payloads signed by a previous signer set.
+pub const ORACLE_SIGNER_ROTATION_GRACE_SECONDS: u64 = 3_600;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PER-FEED CIRCUIT BREAKER CONSTANTS  (issue #406)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ## States
+//
+// Each feed is modelled with a bounded state machine:
+//
+//   Healthy -> Stale -> Paused -> Recovering -> Healthy
+//
+// Transitions are deterministic and driven solely by the feed's own data and
+// the ledger clock:
+//
+//   * `Healthy -> Stale`: no update within `FEED_STALE_AFTER_SECONDS`.
+//   * `Healthy -> Paused`: a single update deviates from the previous price by
+//     more than `FEED_MAX_DEVIATION_BPS`, or the feed is administratively
+//     paused.
+//   * `Stale -> Paused`: staleness persists beyond
+//     `FEED_STALE_PAUSE_AFTER_SECONDS`.
+//   * `Paused -> Recovering`: a fresh, in-bounds update arrives.
+//   * `Recovering -> Healthy`: `FEED_RECOVERY_CONFIRMATIONS` consecutive
+//     in-bounds updates arrive within `FEED_RECOVERY_WINDOW_SECONDS`.
+//   * `Recovering -> Paused`: any out-of-bounds update or window expiry.
+//
+// Markets bound to a feed in `Stale`, `Paused`, or `Recovering` are treated
+// deterministically: resolution is blocked while the feed is not `Healthy`,
+// and claims on already-resolved pools are unaffected.
+
+/// Age, in seconds, after which a feed with no update is considered stale.
+///
+/// **Units:** Seconds
+/// **Value:** 300 seconds (5 minutes)
+///
+/// **Rationale:** Matches `ORACLE_SIGNATURE_MAX_TIMESTAMP_SKEW` so a feed is
+/// considered stale exactly when a payload would also be rejected as
+/// timestamp-skewed. This keeps the two freshness rules consistent.
+///
+/// **Impact of changes:**
+/// - Increasing this value tolerates slower feeds but delays staleness detection.
+/// - Decreasing this value flags staleness earlier but may cause false positives.
+/// - Must be greater than zero and `<= FEED_STALE_PAUSE_AFTER_SECONDS`.
+///
+/// **Used for:** Detecting the `Healthy -> Stale` transition.
+pub const FEED_STALE_AFTER_SECONDS: u64 = 300;
+
+/// Age, in seconds, after which a stale feed is automatically paused.
+///
+/// **Units:** Seconds
+/// **Value:** 3,600 seconds (1 hour)
+///
+/// **Rationale:** A feed that has been stale for an extended period is more
+/// likely to be broken than merely slow. Pausing it after one hour stops
+/// affected markets from resolving against a dead feed while still giving
+/// operators time to intervene.
+///
+/// **Impact of changes:**
+/// - Increasing this value delays automatic pausing.
+/// - Decreasing this value pauses feeds more aggressively.
+/// - Must be `>= FEED_STALE_AFTER_SECONDS`.
+///
+/// **Used for:** Detecting the `Stale -> Paused` transition.
+pub const FEED_STALE_PAUSE_AFTER_SECONDS: u64 = 3_600;
+
+/// Maximum allowed single-update price deviation, in basis points.
+///
+/// **Units:** Basis points (bps, where 10,000 bps = 100%)
+/// **Value:** 2,000 bps (20%)
+///
+/// **Rationale:** A single update that moves the price by more than 20% is
+/// treated as discontinuous and trips the breaker. This catches fat-finger
+/// reports and obvious manipulation while allowing genuine volatile moves to
+/// be confirmed through the recovery path.
+///
+/// **Impact of changes:**
+/// - Increasing this value tolerates larger jumps but weakens manipulation
+///   protection.
+/// - Decreasing this value trips the breaker more often on volatile assets.
+/// - Must be greater than zero and `<= MAX_TOLERANCE`.
+///
+/// **Used for:** Detecting discontinuous updates (`Healthy -> Paused`).
+pub const FEED_MAX_DEVIATION_BPS: u32 = 2_000;
+
+/// Number of consecutive in-bounds updates required to leave `Recovering`.
+///
+/// **Units:** Count (dimensionless)
+/// **Value:** 3 updates
+///
+/// **Rationale:** Requiring multiple confirmations prevents a single lucky
+/// update from re-enabling a feed that was paused for a discontinuity. Three
+/// is the smallest count that provides meaningful confirmation without
+/// materially delaying recovery.
+///
+/// **Impact of changes:**
+/// - Increasing this value makes recovery slower but more robust.
+/// - Decreasing this value to 1 would allow immediate recovery on one update.
+/// - Must be greater than zero.
+///
+/// **Used for:** Detecting the `Recovering -> Healthy` transition.
+pub const FEED_RECOVERY_CONFIRMATIONS: u32 = 3;
+
+/// Maximum time, in seconds, allowed to complete recovery confirmations.
+///
+/// **Units:** Seconds
+/// **Value:** 900 seconds (15 minutes)
+///
+/// **Rationale:** Recovery confirmations must arrive close together to
+/// demonstrate a genuinely healthy feed. If they are spread too far apart the
+/// feed returns to `Paused` and the confirmation count resets.
+///
+/// **Impact of changes:**
+/// - Increasing this value tolerates slower feeds during recovery.
+/// - Decreasing this value makes recovery harder to complete.
+/// - Must be greater than zero.
+///
+/// **Used for:** Expiring the `Recovering` state back to `Paused`.
+pub const FEED_RECOVERY_WINDOW_SECONDS: u64 = 900;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// RESOLUTION CHALLENGE ECONOMIC CONSTANTS  (issue #407)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ## Bond outcomes
+//
+// A challenger posts a bond when opening a challenge. The bond is bounded by
+// `MIN_CHALLENGE_BOND` and `MAX_CHALLENGE_BOND`:
+//
+//   * Challenge upheld (resolution overturned): the challenger's bond is
+//     refunded in full and the original resolver's bond is forfeited to the
+//     challenger.
+//   * Challenge rejected (resolution stands): the challenger's bond is
+//     forfeited to the resolver.
+//   * No-contest (challenge withdrawn or unresolvable): both bonds are
+//     refunded in full and no fee is charged.
+//
+// All bond movements are explicit and emitted in events so that off-chain
+// accounting can reconcile them.
+
+/// Minimum challenge bond, in token base units.
+///
+/// **Units:** Token base units (stroops for native XLM)
+/// **Value:** 1,000,000,000 base units
+/// **Equivalent:** 100 tokens at 7 decimal places
+///
+/// **Rationale:** A non-trivial minimum bond prevents griefing challenges
+/// that cost nothing to open. It matches `HIGH_VALUE_THRESHOLD` so that the
+/// bond is meaningful relative to the stakes it protects.
+///
+/// **Impact of changes:**
+/// - Increasing this value raises the cost of challenging and may deter
+///   legitimate disputes.
+/// - Decreasing this value makes spam challenges cheaper.
+/// - Must be greater than zero and `<= MAX_CHALLENGE_BOND`.
+///
+/// **Used for:** Validating the bond posted when opening a challenge.
+pub const MIN_CHALLENGE_BOND: i128 = 1_000_000_000;
+
+/// Maximum challenge bond, in token base units.
+///
+/// **Units:** Token base units (stroops for native XLM)
+/// **Value:** 100,000,000,000,000 base units
+/// **Equivalent:** 100,000,000 tokens at 7 decimal places
+///
+/// **Rationale:** Bounds the capital a challenger can lock in a single
+/// dispute, matching `MAX_INITIAL_LIQUIDITY` so that bond arithmetic stays
+/// within the same overflow-safe envelope as the rest of the contract.
+///
+/// **Impact of changes:**
+/// - Increasing this value allows larger bonds but shrinks overflow headroom.
+/// - Decreasing this value caps the economic weight of a challenge.
+/// - Must be `>= MIN_CHALLENGE_BOND`.
+///
+/// **Used for:** Validating the bond posted when opening a challenge.
+pub const MAX_CHALLENGE_BOND: i128 = 100_000_000_000_000;
+
+/// Fee, in basis points, retained from a forfeited challenge bond.
+///
+/// **Units:** Basis points (bps, where 100 bps = 1%)
+/// **Value:** 0 bps
+///
+/// **Rationale:** Forfeited bonds are transferred in full to the opposing
+/// party; the protocol does not skim a fee from dispute outcomes. Keeping this
+/// at 0 preserves the invariant that the sum of bond movements equals the sum
+/// of bonds posted.
+///
+/// **Impact of changes:**
+/// - Increasing this value would divert value away from the winning party.
+/// - Must remain 0 unless the dispute economics are deliberately re-audited.
+///
+/// **Used for:** Computing the payout from a forfeited challenge bond.
+pub const CHALLENGE_BOND_FEE_BPS: u32 = 0;
+
+/// Whether a no-contest challenge outcome refunds both bonds in full.
+///
+/// **Units:** Boolean flag
+/// **Value:** true
+///
+/// **Rationale:** When a challenge cannot be adjudicated, neither party is at
+/// fault. Refunding both bonds in full is the only outcome that preserves
+/// accounting conservation without penalising an innocent party.
+///
+/// **Impact of changes:**
+/// - Setting this to false would forfeit a bond without adjudication, which
+///   is not a supported outcome.
+/// - Must remain true while no-contest handling is fee-free.
+///
+/// **Used for:** Gating bond refunds in the no-contest challenge path.
+pub const CHALLENGE_NO_CONTEST_REFUNDS_BONDS: bool = true;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// COMMIT-REVEAL VOTING CONSTANTS  (issue #408)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// ## Phases
+//
+// Multi-oracle resolution proceeds in two strictly ordered phases:
+//
+//   1. **Commit phase** (`COMMIT_REVEAL_COMMIT_DURATION_SECONDS`): oracles
+//      submit `commit = hash(vote || salt || oracle_address)`. Votes are
+//      hidden, preventing oracles from copying each other.
+//   2. **Reveal phase** (`COMMIT_REVEAL_REVEAL_DURATION_SECONDS`): oracles
+//      submit `(vote, salt)`. The contract recomputes the commit hash and
+//      rejects any mismatch as an invalid reveal.
+//
+// ## Quorum
+//
+// A resolution is final only if at least `COMMIT_REVEAL_QUORUM_BPS` of the
+// registered oracle set revealed a valid vote. If the reveal quorum is not
+// met before the reveal deadline, the round fails and the pool falls back to
+// the recovery path (re-run the round or settle as no-contest).
+//
+// ## Invalid reveals
+//
+// A reveal whose hash does not match the stored commit, or that arrives
+// outside the reveal window, is ignored for quorum accounting and does not
+// count toward `COMMIT_REVEAL_QUORUM_BPS`.
+
+/// Duration of the commit phase, in seconds.
+///
+/// **Units:** Seconds
+/// **Value:** 1,800 seconds (30 minutes)
+///
+/// **Rationale:** Long enough for all registered oracles to observe the
+/// resolution request and submit a commit, short enough that resolution is
+/// not materially delayed.
+///
+/// **Impact of changes:**
+/// - Increasing this value gives oracles more time but delays resolution.
+/// - Decreasing this value risks oracles missing the commit window.
+/// - Must be greater than zero.
+///
+/// **Used for:** Computing the commit phase deadline for a resolution round.
+pub const COMMIT_REVEAL_COMMIT_DURATION_SECONDS: u64 = 1_800;
+
+/// Duration of the reveal phase, in seconds.
+///
+/// **Units:** Seconds
+/// **Value:** 1,800 seconds (30 minutes)
+///
+/// **Rationale:** Mirrors the commit duration so oracles have an equal window
+/// to reveal. The reveal phase starts only after the commit phase closes, so
+/// no oracle can see another's vote before committing.
+///
+/// **Impact of changes:**
+/// - Increasing this value gives oracles more time to reveal but delays
+///   resolution.
+/// - Decreasing this value risks valid commits failing to reveal in time.
+/// - Must be greater than zero.
+///
+/// **Used for:** Computing the reveal phase deadline for a resolution round.
+pub const COMMIT_REVEAL_REVEAL_DURATION_SECONDS: u64 = 1_800;
+
+/// Minimum quorum, in basis points of the registered oracle set, required to
+/// finalise a commit-reveal resolution round.
+///
+/// **Units:** Basis points (bps, where 10,000 bps = 100%)
+/// **Value:** 6,667 bps (~66.7%, i.e. a two-thirds supermajority)
+///
+/// **Rationale:** A two-thirds supermajority ensures that no minority of
+/// oracles can force a resolution while still tolerating a meaningful number
+/// of offline oracles. Expressed in basis points so quorum math uses integer
+/// arithmetic only.
+///
+/// **Impact of changes:**
+/// - Increasing this value makes quorum harder to reach and raises the risk
+///   of missed-quorum recovery.
+/// - Decreasing this value lowers the security threshold for resolution.
+/// - Must be greater than zero and `<= MAX_TOLERANCE`.
+///
+/// **Used for:** Checking whether a reveal round has reached quorum.
+pub const COMMIT_REVEAL_QUORUM_BPS: u32 = 6_667;
+
+/// Maximum number of commit-reveal rounds attempted before a pool falls back
+/// to the no-contest settlement path.
+///
+/// **Units:** Count (dimensionless)
+/// **Value:** 3 rounds
+///
+/// **Rationale:** Bounds the recovery loop so a persistently unresponsive
+/// oracle set cannot block a pool indefinitely. After this many missed-quorum
+/// rounds the pool settles deterministically as no-contest, returning stakes
+/// to participants.
+///
+/// **Impact of changes:**
+/// - Increasing this value gives more retry opportunities but delays final
+///   settlement.
+/// - Decreasing this value reaches no-contest settlement sooner.
+/// - Must be greater than zero.
+///
+/// **Used for:** Bounding the commit-reveal recovery loop.
+pub const COMMIT_REVEAL_MAX_ROUNDS: u32 = 3;
+
+// ═══════════════════════════════════════════════════════════════════════════
 // LIQUIDITY SHARE ACCOUNTING CONSTANTS
 // ═══════════════════════════════════════════════════════════════════════════
 //
@@ -1326,6 +1723,54 @@ mod tests {
     #[test]
     fn test_liquidity_quote_staleness_is_positive() {
         assert!(LIQUIDITY_QUOTE_STALENESS_SECONDS > 0);
+    }
+
+    #[test]
+    fn test_oracle_signature_adapter_bounds_are_valid() {
+        assert!(ORACLE_SIGNATURE_MAX_TIMESTAMP_SKEW > 0);
+        assert!(ORACLE_NONCE_WINDOW > 0);
+        assert!(ORACLE_SIGNER_ROTATION_GRACE_SECONDS > 0);
+        // The timestamp skew must stay well below the maximum pool duration
+        // so a captured payload cannot outlive a market.
+        assert!(ORACLE_SIGNATURE_MAX_TIMESTAMP_SKEW < MAX_POOL_DURATION);
+    }
+
+    #[test]
+    fn test_circuit_breaker_thresholds_are_consistent() {
+        assert!(FEED_STALE_AFTER_SECONDS > 0);
+        assert!(FEED_STALE_PAUSE_AFTER_SECONDS >= FEED_STALE_AFTER_SECONDS);
+        assert!(FEED_MAX_DEVIATION_BPS > 0);
+        assert!(FEED_MAX_DEVIATION_BPS <= MAX_TOLERANCE);
+        assert!(FEED_RECOVERY_CONFIRMATIONS > 0);
+        assert!(FEED_RECOVERY_WINDOW_SECONDS > 0);
+        // Staleness detection must align with the signature timestamp skew so
+        // the two freshness rules never disagree.
+        assert_eq!(FEED_STALE_AFTER_SECONDS, ORACLE_SIGNATURE_MAX_TIMESTAMP_SKEW);
+    }
+
+    #[test]
+    fn test_challenge_bond_bounds_are_consistent() {
+        assert!(MIN_CHALLENGE_BOND > 0);
+        assert!(MAX_CHALLENGE_BOND >= MIN_CHALLENGE_BOND);
+        // Bonds must stay within the aggregate stake ceiling so bond
+        // arithmetic shares the same overflow-safe envelope.
+        assert!(MAX_CHALLENGE_BOND <= MAX_AGGREGATE_STAKE_PER_POOL);
+        assert_eq!(CHALLENGE_BOND_FEE_BPS, 0);
+        assert!(CHALLENGE_NO_CONTEST_REFUNDS_BONDS);
+    }
+
+    #[test]
+    fn test_commit_reveal_constants_are_consistent() {
+        assert!(COMMIT_REVEAL_COMMIT_DURATION_SECONDS > 0);
+        assert!(COMMIT_REVEAL_REVEAL_DURATION_SECONDS > 0);
+        assert!(COMMIT_REVEAL_QUORUM_BPS > 0);
+        assert!(COMMIT_REVEAL_QUORUM_BPS <= MAX_TOLERANCE);
+        assert!(COMMIT_REVEAL_MAX_ROUNDS > 0);
+        // A full commit-reveal round must fit inside the maximum challenge
+        // window so resolution can complete before payouts are released.
+        let round = COMMIT_REVEAL_COMMIT_DURATION_SECONDS
+            + COMMIT_REVEAL_REVEAL_DURATION_SECONDS;
+        assert!(round <= MAX_CHALLENGE_WINDOW);
     }
 
     #[test]

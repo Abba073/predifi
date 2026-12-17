@@ -94,6 +94,30 @@
 //! - **`set_fee_tiers(env, admin, tiers)`**: Set dynamic fee tier thresholds.
 //!   - *Role Required*: Admin (0)
 //!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`add_oracle_signer(env, admin, signer)`**: Register an authorized oracle
+//!   payload signer (Issue #405).
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`remove_oracle_signer(env, admin, signer)`**: Revoke an oracle payload
+//!   signer. Replay protection state for the signer is retained.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`rotate_oracle_signer(env, admin, old_signer, new_signer)`**: Atomically
+//!   replace an authorized signer with a new one.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`pause_feed(env, admin, feed_id)`**: Trip the per-feed circuit breaker
+//!   for `feed_id` (Issue #406).
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`resume_feed(env, admin, feed_id)`**: Resume a paused feed once it is
+//!   healthy again.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`confirm_feed_recovery(env, admin, feed_id)`**: Force-confirm recovery
+//!   of a feed, clearing the breaker and returning it to `Active`.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
 //!
 //! ### Pool-Creator Operations (Requires Pool Creator Authentication)
 //! An unauthorized caller (not matching `pool.creator`) attempting these functions receives `PredifiError::Unauthorized`.
@@ -1601,6 +1625,243 @@ impl PredifiContract {
             .persistent()
             .get(&DataKey::FeeTiers)
             .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    // ── Issue #405: Oracle signer rotation ────────────────────────────────────
+
+    /// Register an authorized oracle payload signer.
+    ///
+    /// Signers are stored in a persistent allow-list consulted by the oracle
+    /// signature adapter. Rotation is performed by adding the new signer and
+    /// removing the old one (or atomically via [`Self::rotate_oracle_signer`]).
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – signer is already registered.
+    pub fn add_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: Address,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "add_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        if env.storage().persistent().has(&key) {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().set(&key, &true);
+        Self::extend_persistent(&env, &key);
+        Self::extend_instance(&env);
+
+        crate::OracleSignerAddedEvent {
+            admin,
+            signer,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Revoke an authorized oracle payload signer.
+    ///
+    /// Replay-protection state (last accepted timestamp / nonce) is retained so
+    /// that a re-added signer cannot replay previously accepted payloads.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – signer is not registered.
+    pub fn remove_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: Address,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "remove_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        if !env.storage().persistent().has(&key) {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().remove(&key);
+        Self::extend_instance(&env);
+
+        crate::OracleSignerRemovedEvent {
+            admin,
+            signer,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Atomically rotate an authorized oracle signer: `old_signer` is revoked
+    /// and `new_signer` is registered in a single transaction.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – `old_signer` is not registered, or
+    ///   `new_signer` is already registered.
+    pub fn rotate_oracle_signer(
+        env: Env,
+        admin: Address,
+        old_signer: Address,
+        new_signer: Address,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "rotate_oracle_signer")?;
+
+        let old_key = DataKey::OracleSigner(old_signer.clone());
+        let new_key = DataKey::OracleSigner(new_signer.clone());
+        if !env.storage().persistent().has(&old_key) {
+            return Err(PredifiError::InvalidData);
+        }
+        if env.storage().persistent().has(&new_key) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        env.storage().persistent().remove(&old_key);
+        env.storage().persistent().set(&new_key, &true);
+        Self::extend_persistent(&env, &new_key);
+        Self::extend_instance(&env);
+
+        let timestamp = env.ledger().timestamp();
+        crate::OracleSignerRemovedEvent {
+            admin: admin.clone(),
+            signer: old_signer,
+            timestamp,
+        }
+        .publish(&env);
+        crate::OracleSignerAddedEvent {
+            admin,
+            signer: new_signer,
+            timestamp,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Return whether `signer` is currently an authorized oracle signer.
+    pub fn is_oracle_signer(env: Env, signer: Address) -> bool {
+        let key = DataKey::OracleSigner(signer);
+        let allowed = env.storage().persistent().has(&key);
+        if allowed {
+            Self::extend_persistent(&env, &key);
+        }
+        allowed
+    }
+
+    // ── Issue #406: Per-feed circuit breakers ─────────────────────────────────
+
+    /// Trip the per-feed circuit breaker for `feed_id`, moving the feed to the
+    /// `Paused` state. Markets bound to the feed must treat it as unavailable.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – feed is already paused.
+    pub fn pause_feed(env: Env, admin: Address, feed_id: Symbol) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "pause_feed")?;
+
+        let key = DataKey::FeedCircuitBreaker(feed_id.clone());
+        let current: u32 = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if current == 2u32 {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().set(&key, &2u32);
+        Self::extend_persistent(&env, &key);
+        Self::extend_instance(&env);
+
+        crate::FeedPausedEvent {
+            admin,
+            feed_id,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Resume a paused feed, returning it to the `Recovered` state. The feed
+    /// must be explicitly confirmed via [`Self::confirm_feed_recovery`] before
+    /// it is treated as fully `Active` again.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – feed is not currently paused.
+    pub fn resume_feed(env: Env, admin: Address, feed_id: Symbol) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "resume_feed")?;
+
+        let key = DataKey::FeedCircuitBreaker(feed_id.clone());
+        let current: u32 = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if current != 2u32 {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().set(&key, &3u32);
+        Self::extend_persistent(&env, &key);
+        Self::extend_instance(&env);
+
+        crate::FeedResumedEvent {
+            admin,
+            feed_id,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Force-confirm recovery of a feed, clearing the circuit breaker and
+    /// returning the feed to the `Active` state.
+    ///
+    /// # Errors
+    /// - [`PredifiError::ContractPaused`] – contract is paused.
+    /// - [`PredifiError::Unauthorized`]   – caller lacks Admin role (0).
+    /// - [`PredifiError::InvalidData`]    – feed is already active.
+    pub fn confirm_feed_recovery(
+        env: Env,
+        admin: Address,
+        feed_id: Symbol,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "confirm_feed_recovery")?;
+
+        let key = DataKey::FeedCircuitBreaker(feed_id.clone());
+        let current: u32 = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if current == 0u32 {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().remove(&key);
+        Self::extend_instance(&env);
+
+        crate::FeedRecoveryConfirmedEvent {
+            admin,
+            feed_id,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Return the circuit-breaker state for `feed_id`:
+    /// `0` = Active, `1` = Stale, `2` = Paused, `3` = Recovered.
+    pub fn get_feed_state(env: Env, feed_id: Symbol) -> u32 {
+        let key = DataKey::FeedCircuitBreaker(feed_id);
+        let state = env.storage().persistent().get(&key).unwrap_or(0u32);
+        if env.storage().persistent().has(&key) {
+            Self::extend_persistent(&env, &key);
+        }
+        state
     }
 
     // ── Issue #1125: Storage TTL renewal helper ───────────────────────────────

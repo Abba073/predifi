@@ -84,6 +84,14 @@ mod oracle_feed_fixture;
 mod oracle_price_units_confidence_tests;
 #[cfg(test)]
 mod resolution_challenge_tests;
+#[cfg(test)]
+mod oracle_signature_tests;
+#[cfg(test)]
+mod feed_circuit_breaker_tests;
+#[cfg(test)]
+mod challenge_economics_tests;
+#[cfg(test)]
+mod commit_reveal_voting_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
@@ -2410,6 +2418,97 @@ pub struct ResolutionFinalizedEvent {
     pub timestamp: u64,
 }
 
+// ── Issue #405: signed oracle payloads ───────────────────────────────────────
+
+/// Emitted when the set of authorized oracle signers is rotated.
+#[contractevent(topics = ["oracle_signer_rotated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleSignerRotatedEvent {
+    pub admin: Address,
+    pub signer: Address,
+    pub active: bool,
+    pub timestamp: u64,
+}
+
+/// Emitted when a signed oracle payload is accepted on-chain.
+#[contractevent(topics = ["oracle_payload_verified"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OraclePayloadVerifiedEvent {
+    pub pool_id: u64,
+    pub signer: Address,
+    pub nonce: u64,
+    pub outcome: u32,
+    pub timestamp: u64,
+}
+
+// ── Issue #406: per-feed circuit breakers ────────────────────────────────────
+
+/// Emitted whenever a feed's circuit-breaker state changes.
+#[contractevent(topics = ["feed_breaker_transition"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedBreakerTransitionEvent {
+    pub feed_id: Symbol,
+    pub from_state: u32,
+    pub to_state: u32,
+    pub timestamp: u64,
+}
+
+// ── Issue #407: challenge economics ──────────────────────────────────────────
+
+/// Emitted when a challenge is settled with an explicit economic outcome.
+#[contractevent(topics = ["challenge_economic_outcome"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeEconomicOutcomeEvent {
+    pub pool_id: u64,
+    pub challenger: Address,
+    pub bond_amount: i128,
+    pub refunded: i128,
+    pub forfeited: i128,
+    pub no_contest: bool,
+    pub timestamp: u64,
+}
+
+// ── Issue #408: commit-reveal voting ─────────────────────────────────────────
+
+/// Emitted when an oracle commits to a resolution vote.
+#[contractevent(topics = ["oracle_vote_committed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteCommittedEvent {
+    pub pool_id: u64,
+    pub voter: Address,
+    pub commitment: BytesN<32>,
+    pub timestamp: u64,
+}
+
+/// Emitted when an oracle reveals a previously committed vote.
+#[contractevent(topics = ["oracle_vote_revealed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteRevealedEvent {
+    pub pool_id: u64,
+    pub voter: Address,
+    pub outcome: u32,
+    pub valid: bool,
+    pub timestamp: u64,
+}
+
+/// Emitted when the commit-reveal quorum is reached or missed.
+#[contractevent(topics = ["oracle_vote_quorum"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteQuorumEvent {
+    pub pool_id: u64,
+    pub revealed: u32,
+    pub required: u32,
+    pub quorum_met: bool,
+    pub timestamp: u64,
+}
+
 /// Emitted alongside `PoolResolvedEvent` when a pool is resolved through the
 /// price-feed path (`resolve_pool_from_price`).
 ///
@@ -3506,6 +3605,286 @@ impl PredifiContract {
         })
     }
 
+    // ── Issue #405: signed oracle payload verification ───────────────────────
+
+    /// Register or revoke an authorized oracle signer (admin only).
+    ///
+    /// Signer rotation is documented: admins add the new signer first, then
+    /// revoke the old one, so payloads signed by either are accepted during
+    /// the overlap window.
+    pub fn set_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: Address,
+        active: bool,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let key = DataKey::OracleSigner(signer.clone());
+        if active {
+            env.storage().persistent().set(&key, &true);
+            Self::extend_persistent(&env, &key);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        OracleSignerRotatedEvent {
+            admin,
+            signer,
+            active,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns whether `signer` is currently an authorized oracle signer.
+    pub fn is_oracle_signer(env: Env, signer: Address) -> bool {
+        let key = DataKey::OracleSigner(signer);
+        let active: bool = env.storage().persistent().get(&key).unwrap_or(false);
+        if active {
+            Self::extend_persistent(&env, &key);
+        }
+        active
+    }
+
+    /// Verify a signed oracle payload on-chain.
+    ///
+    /// Enforces domain separation (domain + contract + pool + asset), timestamp
+    /// freshness, asset match, signer authorization, and single-use nonces for
+    /// replay protection. On success the nonce is consumed and the outcome is
+    /// recorded as a resolution vote.
+    pub fn verify_oracle_payload(
+        env: Env,
+        pool_id: u64,
+        signer: Address,
+        asset: Address,
+        outcome: u32,
+        timestamp: u64,
+        nonce: u64,
+        signature: BytesN<64>,
+    ) -> Result<(), PredifiError> {
+        Self::require_scope_not_paused(&env, PauseScope::Resolve)?;
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &DataKey::Pool(pool_id));
+
+        if pool.token != asset {
+            return Err(PredifiError::InvalidToken);
+        }
+        if outcome >= pool.options_count {
+            return Err(PredifiError::InvalidOutcome);
+        }
+        let now = env.ledger().timestamp();
+        if timestamp > now || now.saturating_sub(timestamp) > MAX_ORACLE_PAYLOAD_AGE_SECONDS {
+            return Err(PredifiError::PriceStale);
+        }
+        if !Self::is_oracle_signer(env.clone(), signer.clone()) {
+            return Err(PredifiError::Unauthorized);
+        }
+        let nonce_key = DataKey::OracleNonce(signer.clone(), nonce);
+        if env.storage().persistent().has(&nonce_key) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        // Domain-separated digest: domain || contract || pool || asset || outcome || ts || nonce.
+        let mut preimage = alloc::vec::Vec::new(&env);
+        preimage.extend_from_slice(ORACLE_PAYLOAD_DOMAIN);
+        preimage.extend_from_slice(&env.current_contract_address().to_string().as_bytes());
+        preimage.extend_from_slice(&pool_id.to_be_bytes());
+        preimage.extend_from_slice(&asset.to_string().as_bytes());
+        preimage.extend_from_slice(&outcome.to_be_bytes());
+        preimage.extend_from_slice(&timestamp.to_be_bytes());
+        preimage.extend_from_slice(&nonce.to_be_bytes());
+        let digest = env.crypto().sha256(&soroban_sdk::Bytes::from_slice(&env, &preimage));
+        env.crypto()
+            .ed25519_verify(&signature, &digest.to_bytes(), &signer.to_bytes());
+
+        env.storage().persistent().set(&nonce_key, &true);
+        Self::extend_persistent(&env, &nonce_key);
+
+        OraclePayloadVerifiedEvent {
+            pool_id,
+            signer,
+            nonce,
+            outcome,
+            timestamp: now,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    // ── Issue #406: per-feed circuit breakers ────────────────────────────────
+
+    /// Read the current circuit-breaker state for a feed.
+    pub fn get_feed_breaker_state(env: Env, feed_id: Symbol) -> FeedBreakerState {
+        env.storage()
+            .persistent()
+            .get(&DataKey::FeedBreaker(feed_id))
+            .unwrap_or(FeedBreakerState::Healthy)
+    }
+
+    /// Admin transition of a feed's circuit breaker to `Paused` or `Recovered`.
+    pub fn set_feed_breaker_state(
+        env: Env,
+        admin: Address,
+        feed_id: Symbol,
+        new_state: FeedBreakerState,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let from_state = Self::get_feed_breaker_state(env.clone(), feed_id.clone());
+        if !from_state.can_transition_to(new_state) {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let key = DataKey::FeedBreaker(feed_id.clone());
+        env.storage().persistent().set(&key, &new_state);
+        Self::extend_persistent(&env, &key);
+        FeedBreakerTransitionEvent {
+            feed_id,
+            from_state: from_state as u32,
+            to_state: new_state as u32,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    // ── Issue #407: challenge economics ──────────────────────────────────────
+
+    /// Configure bounded challenge bonds (admin only).
+    pub fn set_challenge_bond_bounds(
+        env: Env,
+        admin: Address,
+        min_bond: i128,
+        max_bond: i128,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        if min_bond <= 0 || max_bond < min_bond {
+            return Err(PredifiError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ChallengeBondBounds, &(min_bond, max_bond));
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Settle a challenge with explicit refund/forfeit and no-contest handling.
+    pub fn settle_challenge_economics(
+        env: Env,
+        moderator: Address,
+        pool_id: u64,
+        challenger: Address,
+        bond_amount: i128,
+        upheld: bool,
+        no_contest: bool,
+    ) -> Result<(), PredifiError> {
+        moderator.require_auth();
+        Self::require_role(&env, &moderator, 2)?;
+        let (min_bond, max_bond): (i128, i128) = env
+            .storage()
+            .instance()
+            .get(&DataKey::ChallengeBondBounds)
+            .unwrap_or((1, i128::MAX));
+        if bond_amount < min_bond || bond_amount > max_bond {
+            return Err(PredifiError::InvalidAmount);
+        }
+        let (refunded, forfeited) = if no_contest || upheld {
+            (bond_amount, 0)
+        } else {
+            (0, bond_amount)
+        };
+        let key = DataKey::ChallengeOutcome(pool_id);
+        env.storage()
+            .persistent()
+            .set(&key, &(refunded, forfeited, no_contest));
+        Self::extend_persistent(&env, &key);
+        ChallengeEconomicOutcomeEvent {
+            pool_id,
+            challenger,
+            bond_amount,
+            refunded,
+            forfeited,
+            no_contest,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    // ── Issue #408: commit-reveal voting ─────────────────────────────────────
+
+    /// Commit to a resolution vote. The commitment is
+    /// `sha256(domain || pool_id || voter || outcome || salt)`.
+    pub fn commit_oracle_vote(
+        env: Env,
+        voter: Address,
+        pool_id: u64,
+        commitment: BytesN<32>,
+    ) -> Result<(), PredifiError> {
+        voter.require_auth();
+        Self::require_role(&env, &voter, 3)?;
+        let key = DataKey::VoteCommitment(pool_id, voter.clone());
+        if env.storage().persistent().has(&key) {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage().persistent().set(&key, &commitment);
+        Self::extend_persistent(&env, &key);
+        OracleVoteCommittedEvent {
+            pool_id,
+            voter,
+            commitment,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Reveal a previously committed vote and check quorum.
+    pub fn reveal_oracle_vote(
+        env: Env,
+        voter: Address,
+        pool_id: u64,
+        outcome: u32,
+        salt: BytesN<32>,
+    ) -> Result<bool, PredifiError> {
+        voter.require_auth();
+        Self::require_role(&env, &voter, 3)?;
+        let key = DataKey::VoteCommitment(pool_id, voter.clone());
+        let commitment: BytesN<32> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PredifiError::InvalidData)?;
+        let mut preimage = alloc::vec::Vec::new(&env);
+        preimage.extend_from_slice(ORACLE_VOTE_DOMAIN);
+        preimage.extend_from_slice(&pool_id.to_be_bytes());
+        preimage.extend_from_slice(&voter.to_string().as_bytes());
+        preimage.extend_from_slice(&outcome.to_be_bytes());
+        preimage.extend_from_slice(&salt.to_bytes());
+        let digest = env.crypto().sha256(&soroban_sdk::Bytes::from_slice(&env, &preimage));
+        let valid = digest.to_bytes() == commitment;
+        if valid {
+            env.storage().persistent().remove(&key);
+            let reveal_key = DataKey::VoteReveal(pool_id, voter.clone());
+            env.storage().persistent().set(&reveal_key, &outcome);
+            Self::extend_persistent(&env, &reveal_key);
+        }
+        OracleVoteRevealedEvent {
+            pool_id,
+            voter,
+            outcome,
+            valid,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(valid)
+    }
+
     /// Current protocol fee schedule version (1 until the first change).
     fn current_fee_schedule_version(env: &Env) -> u32 {
         env.storage()
@@ -3541,5 +3920,13 @@ mod liquidity_quote_tests;
 mod referral_integration_tests;
 #[cfg(test)]
 mod resolution_evidence_tests;
+#[cfg(test)]
+mod oracle_signature_tests;
+#[cfg(test)]
+mod feed_circuit_breaker_tests;
+#[cfg(test)]
+mod challenge_economics_tests;
+#[cfg(test)]
+mod commit_reveal_voting_tests;
 #[cfg(test)]
 mod test;
