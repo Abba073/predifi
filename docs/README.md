@@ -20,6 +20,7 @@ This directory contains comprehensive documentation for the PrediFi prediction m
 | **[SMART_CONTRACT_DEPLOYMENT_GUIDE.md](./SMART_CONTRACT_DEPLOYMENT_GUIDE.md)** | Step-by-step guide for deploying PrediFi smart contracts to Stellar testnet and mainnet | Current |
 | **[quickstart.md](./quickstart.md)** | Quick start guide for developers | Current |
 | **[ARCHITECTURE_OVERVIEW.md](./ARCHITECTURE_OVERVIEW.md)** | System architecture and component overview | Current |
+| **[ARCHITECTURE_FRESHNESS_CHECKS.md](./ARCHITECTURE_FRESHNESS_CHECKS.md)** | Automated architecture diagram freshness verification and drift handling | Current |
 | **[ERROR_HANDLING_REFERENCE.md](./ERROR_HANDLING_REFERENCE.md)** | Comprehensive error codes and troubleshooting | Current |
 | **[troubleshooting.md](./troubleshooting.md)** | Common issues and solutions | Current |
 | **[prediction-lifecycle.md](./prediction-lifecycle.md)** | Prediction market lifecycle documentation | Current |
