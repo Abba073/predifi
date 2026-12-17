@@ -6,6 +6,10 @@
 // source of truth.
 
 pub mod api_versioning;
+pub mod checkpoint_snapshot;
+pub mod deprecation_telemetry;
+pub mod event_digest;
+pub mod query_budget;
 pub mod abuse;
 pub mod cache_coalesce;
 pub mod categories;
