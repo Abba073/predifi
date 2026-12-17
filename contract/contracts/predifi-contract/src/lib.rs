@@ -84,6 +84,18 @@ mod oracle_feed_fixture;
 mod oracle_price_units_confidence_tests;
 #[cfg(test)]
 mod resolution_challenge_tests;
+mod protocol_admin;
+mod oracle_bond;
+mod settlement_quote;
+mod token_metadata;
+#[cfg(test)]
+mod protocol_admin_tests;
+#[cfg(test)]
+mod oracle_bond_tests;
+#[cfg(test)]
+mod settlement_quote_tests;
+#[cfg(test)]
+mod token_metadata_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
@@ -107,6 +119,20 @@ pub use quote::{
 };
 pub use quote::LiquidityQuote as PureQuote;
 pub use quote::QuotePoolState as PureQuotePoolState;
+pub use protocol_admin::{
+    AdminAction, AdminProposal, AdminThresholdConfig, EmergencyRecoveryState, ProtocolAdminError,
+    DEFAULT_ADMIN_THRESHOLD, MAX_ADMIN_THRESHOLD, MIN_ADMIN_THRESHOLD,
+};
+pub use oracle_bond::{
+    OracleBond, OracleBondConfig, OracleBondError, OracleSlashRecord, DEFAULT_ORACLE_BOND_BPS,
+    MAX_ORACLE_BOND_BPS, MAX_ORACLE_SLASH_BPS,
+};
+pub use settlement_quote::{
+    SettlementQuote, SettlementQuoteError, SETTLEMENT_QUOTE_VERSION,
+};
+pub use token_metadata::{
+    TokenDecimals, TokenMetadataError, MAX_TOKEN_DECIMALS, TOKEN_METADATA_VERSION,
+};
 
 /// Quoted result for a liquidity deposit or withdrawal.
 ///
@@ -3521,6 +3547,313 @@ impl PredifiContract {
         env.storage()
             .instance()
             .set(&DataKey::FeeScheduleVersion, &next);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #403 — Threshold multisignature control for protocol administration
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    // High-impact administrative actions (fee changes, treasury changes, token
+    // whitelist changes, upgrades, migrations, pause/unpause) can be routed
+    // through a reviewed threshold model.  The model is opt-in: until an admin
+    // configures a threshold (>= 2 signers), the legacy single-key entry points
+    // remain fully compatible.  Once configured, `execute_admin_proposal`
+    // enforces the threshold and the legacy entry points reject high-impact
+    // actions with `PredifiError::ThresholdRequired`.
+
+    /// Configure the threshold multisig model for protocol administration.
+    ///
+    /// Only callable by an admin.  `threshold` must be within
+    /// `[MIN_ADMIN_THRESHOLD, MAX_ADMIN_THRESHOLD]` and `signers` must contain
+    /// at least `threshold` distinct addresses.
+    pub fn configure_admin_threshold(
+        env: Env,
+        admin: Address,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<AdminThresholdConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::configure_threshold(&env, &admin, signers, threshold)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read the current threshold multisig configuration, if any.
+    pub fn get_admin_threshold(env: Env) -> Option<AdminThresholdConfig> {
+        protocol_admin::get_threshold(&env)
+    }
+
+    /// Propose a high-impact administrative action for threshold approval.
+    ///
+    /// Returns the proposal id.  The proposal is not executed until
+    /// `approve_admin_proposal` has collected `threshold` distinct approvals
+    /// and `execute_admin_proposal` is called.
+    pub fn propose_admin_action(
+        env: Env,
+        proposer: Address,
+        action: AdminAction,
+        payload_hash: BytesN<32>,
+    ) -> Result<u64, PredifiError> {
+        proposer.require_auth();
+        Self::require_admin(&env, &proposer)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::propose(&env, &proposer, action, payload_hash)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Approve a pending administrative proposal.  Each signer may approve a
+    /// given proposal at most once.
+    pub fn approve_admin_proposal(
+        env: Env,
+        signer: Address,
+        proposal_id: u64,
+    ) -> Result<u32, PredifiError> {
+        signer.require_auth();
+        Self::require_admin(&env, &signer)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::approve(&env, &signer, proposal_id)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Execute a proposal once it has reached the configured threshold.
+    pub fn execute_admin_proposal(
+        env: Env,
+        executor: Address,
+        proposal_id: u64,
+    ) -> Result<AdminProposal, PredifiError> {
+        executor.require_auth();
+        Self::require_admin(&env, &executor)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::execute(&env, &executor, proposal_id)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read a pending or executed administrative proposal.
+    pub fn get_admin_proposal(env: Env, proposal_id: u64) -> Option<AdminProposal> {
+        protocol_admin::get_proposal(&env, proposal_id)
+    }
+
+    /// Initiate emergency recovery of the threshold configuration.
+    ///
+    /// Emergency recovery requires a supermajority of the currently configured
+    /// signers and is time-locked by `EMERGENCY_RECOVERY_DELAY_SECONDS` before
+    /// it can be finalized with `finalize_emergency_recovery`.
+    pub fn initiate_emergency_recovery(
+        env: Env,
+        admin: Address,
+        new_signers: Vec<Address>,
+        new_threshold: u32,
+    ) -> Result<EmergencyRecoveryState, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        protocol_admin::initiate_emergency_recovery(&env, &admin, new_signers, new_threshold)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Finalize a previously initiated emergency recovery once its timelock
+    /// has elapsed.
+    pub fn finalize_emergency_recovery(
+        env: Env,
+        admin: Address,
+    ) -> Result<AdminThresholdConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        protocol_admin::finalize_emergency_recovery(&env, &admin)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read the current emergency recovery state, if any.
+    pub fn get_emergency_recovery(env: Env) -> Option<EmergencyRecoveryState> {
+        protocol_admin::get_emergency_recovery(&env)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #404 — Bonded oracle participation and slashing economics
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    // Opt-in oracle bond model.  Oracles may post a bond before participating
+    // in resolution; objective faults (conflicting resolution, missed
+    // resolution, invalid proof) can be slashed by an admin after an appeal
+    // window.  Accounting invariant: `bonded_total == sum(active bonds)`.
+
+    /// Configure the oracle bond parameters (opt-in; disabled by default).
+    pub fn configure_oracle_bond(
+        env: Env,
+        admin: Address,
+        config: OracleBondConfig,
+    ) -> Result<OracleBondConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        oracle_bond::configure(&env, &admin, config).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read the current oracle bond configuration.
+    pub fn get_oracle_bond_config(env: Env) -> OracleBondConfig {
+        oracle_bond::get_config(&env)
+    }
+
+    /// Post a bond for an oracle address.  Transfers `amount` base units from
+    /// `oracle` into the contract escrow.
+    pub fn post_oracle_bond(
+        env: Env,
+        oracle: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<OracleBond, PredifiError> {
+        oracle.require_auth();
+        Self::require_not_paused(&env)?;
+        oracle_bond::post_bond(&env, &oracle, &token, amount).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read the active bond for an oracle, if any.
+    pub fn get_oracle_bond(env: Env, oracle: Address) -> Option<OracleBond> {
+        oracle_bond::get_bond(&env, &oracle)
+    }
+
+    /// Request release of an oracle's bond after the unbonding delay.
+    pub fn request_oracle_unbond(env: Env, oracle: Address) -> Result<OracleBond, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::request_unbond(&env, &oracle).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Withdraw an oracle's bond once the unbonding delay has elapsed and no
+    /// pending slash is outstanding.
+    pub fn withdraw_oracle_bond(env: Env, oracle: Address) -> Result<i128, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::withdraw_bond(&env, &oracle).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Slash an oracle's bond for an objective fault.  Requires admin authority
+    /// and records an appealable slash entry.
+    pub fn slash_oracle_bond(
+        env: Env,
+        admin: Address,
+        oracle: Address,
+        slash_bps: u32,
+        evidence_hash: BytesN<32>,
+    ) -> Result<OracleSlashRecord, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        oracle_bond::slash(&env, &admin, &oracle, slash_bps, evidence_hash)
+            .map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Appeal a recorded slash within the appeal window.
+    pub fn appeal_oracle_slash(
+        env: Env,
+        oracle: Address,
+        slash_id: u64,
+        evidence_hash: BytesN<32>,
+    ) -> Result<OracleSlashRecord, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::appeal(&env, &oracle, slash_id, evidence_hash)
+            .map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read a slash record by id.
+    pub fn get_oracle_slash(env: Env, slash_id: u64) -> Option<OracleSlashRecord> {
+        oracle_bond::get_slash(&env, slash_id)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #411 — Deterministic contract-side settlement quote view
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Read-only deterministic settlement quote for a (user, pool) pair.
+    ///
+    /// Shares fee, rounding and eligibility semantics with `claim_winnings`
+    /// so that the estimate provably matches a successful claim.  Never
+    /// mutates state and never emits events.
+    pub fn quote_settlement(
+        env: Env,
+        pool_id: u64,
+        user: Address,
+    ) -> Result<SettlementQuote, PredifiError> {
+        settlement_quote::quote_settlement(&env, pool_id, &user)
+            .map_err(Self::map_settlement_quote_error)
+    }
+
+    /// Version tag of the settlement quote semantics currently deployed.
+    pub fn settlement_quote_version(_env: Env) -> u32 {
+        SETTLEMENT_QUOTE_VERSION
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #412 — Bounded token decimals discovery
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Discover and cache the decimals of a whitelisted token, bounded to
+    /// `[0, MAX_TOKEN_DECIMALS]`.  Missing or malformed metadata falls back to
+    /// `DEFAULT_TOKEN_DECIMALS` (7, the Stellar convention) without affecting
+    /// integer base-unit settlement.
+    pub fn get_token_decimals(env: Env, token: Address) -> TokenDecimals {
+        token_metadata::get_decimals(&env, &token)
+    }
+
+    /// Refresh cached token decimals from the token contract, bounded and
+    /// safe against missing or changed metadata.
+    pub fn refresh_token_decimals(
+        env: Env,
+        admin: Address,
+        token: Address,
+    ) -> Result<TokenDecimals, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        token_metadata::refresh_decimals(&env, &token)
+            .map_err(Self::map_token_metadata_error)
+    }
+
+    /// Version tag of the token metadata handling semantics.
+    pub fn token_metadata_version(_env: Env) -> u32 {
+        TOKEN_METADATA_VERSION
+    }
+
+    fn map_protocol_admin_error(e: ProtocolAdminError) -> PredifiError {
+        match e {
+            ProtocolAdminError::Unauthorized => PredifiError::Unauthorized,
+            ProtocolAdminError::InvalidThreshold => PredifiError::InvalidAmount,
+            ProtocolAdminError::ProposalNotFound => PredifiError::PoolNotFound,
+            ProtocolAdminError::AlreadyApproved => PredifiError::InvalidPoolState,
+            ProtocolAdminError::ThresholdNotMet => PredifiError::InvalidPoolState,
+            ProtocolAdminError::AlreadyExecuted => PredifiError::InvalidPoolState,
+            ProtocolAdminError::RecoveryNotInitiated => PredifiError::InvalidPoolState,
+            ProtocolAdminError::RecoveryTimelockActive => PredifiError::InvalidPoolState,
+            ProtocolAdminError::InvalidSigners => PredifiError::InvalidAmount,
+        }
+    }
+
+    fn map_oracle_bond_error(e: OracleBondError) -> PredifiError {
+        match e {
+            OracleBondError::Unauthorized => PredifiError::Unauthorized,
+            OracleBondError::BondNotFound => PredifiError::PoolNotFound,
+            OracleBondError::InvalidAmount => PredifiError::InvalidAmount,
+            OracleBondError::InvalidSlashBps => PredifiError::InvalidAmount,
+            OracleBondError::UnbondingNotReady => PredifiError::InvalidPoolState,
+            OracleBondError::SlashNotFound => PredifiError::PoolNotFound,
+            OracleBondError::AppealWindowClosed => PredifiError::InvalidPoolState,
+            OracleBondError::AlreadyAppealed => PredifiError::InvalidPoolState,
+            OracleBondError::PendingSlash => PredifiError::InvalidPoolState,
+        }
+    }
+
+    fn map_settlement_quote_error(e: SettlementQuoteError) -> PredifiError {
+        match e {
+            SettlementQuoteError::PoolNotFound => PredifiError::PoolNotFound,
+            SettlementQuoteError::PoolNotResolved => PredifiError::InvalidPoolState,
+            SettlementQuoteError::AlreadyClaimed => PredifiError::InvalidPoolState,
+            SettlementQuoteError::NoWinningStake => PredifiError::InvalidAmount,
+            SettlementQuoteError::Overflow => PredifiError::InvalidData,
+        }
+    }
+
+    fn map_token_metadata_error(e: TokenMetadataError) -> PredifiError {
+        match e {
+            TokenMetadataError::Unauthorized => PredifiError::Unauthorized,
+            TokenMetadataError::InvalidDecimals => PredifiError::InvalidData,
+            TokenMetadataError::MetadataUnavailable => PredifiError::InvalidData,
+        }
     }
 }
 

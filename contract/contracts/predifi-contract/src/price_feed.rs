@@ -138,6 +138,144 @@
 use crate::{DataKey, PredifiError, MAX_TOLERANCE};
 use soroban_sdk::{contracttype, Address, Env, Symbol, Vec};
 
+/// Maximum number of decimal places supported for display-only token metadata.
+///
+/// Token decimals are used **only** for human-readable display formatting. All
+/// settlement, accounting, and payout math is performed in integer base units
+/// and never depends on this value.
+pub const MAX_TOKEN_DECIMALS: u32 = 18;
+
+/// Fallback decimal precision used when token metadata is missing, malformed,
+/// or otherwise unusable for display.
+pub const DEFAULT_DISPLAY_DECIMALS: u32 = 7;
+
+/// Bounded, display-only token metadata.
+///
+/// This struct captures the decimal precision of a token for display purposes
+/// only. It is deliberately decoupled from settlement logic: changing or
+/// removing this metadata can never alter amounts held or transferred by the
+/// contract, which are always expressed in integer base units.
+///
+/// # Bounds
+/// - `decimals` is clamped to `[0, MAX_TOKEN_DECIMALS]`.
+/// - `is_fallback` is `true` when the stored metadata was missing, malformed,
+///   or out of bounds and `DEFAULT_DISPLAY_DECIMALS` was substituted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct TokenMetadata {
+    /// Display-only decimal precision for the token.
+    pub decimals: u32,
+    /// True when the value is a fallback rather than stored metadata.
+    pub is_fallback: bool,
+}
+
+/// Bounded token-metadata handling for display purposes.
+///
+/// All functions in this adapter are display-only. They never participate in
+/// settlement, accounting, or payout calculations, which remain in integer
+/// base units.
+#[allow(dead_code)]
+pub struct TokenMetadataAdapter;
+
+#[allow(dead_code)]
+impl TokenMetadataAdapter {
+    /// Store bounded token metadata for display.
+    ///
+    /// # Validation
+    /// - `decimals` must be `<= MAX_TOKEN_DECIMALS`; otherwise `InvalidData`
+    ///   is returned and no metadata is stored.
+    ///
+    /// # Storage
+    /// Stores `TokenMetadata` at `DataKey::TokenMetadata(token)` in persistent
+    /// storage. This value is display-only and never affects settlement.
+    pub fn set_token_metadata(
+        env: &Env,
+        token: &Address,
+        decimals: u32,
+    ) -> Result<(), PredifiError> {
+        if decimals > MAX_TOKEN_DECIMALS {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let metadata = TokenMetadata {
+            decimals,
+            is_fallback: false,
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::TokenMetadata(token.clone()), &metadata);
+
+        Ok(())
+    }
+
+    /// Look up bounded token decimals for display.
+    ///
+    /// Returns the stored decimals when present and within bounds. When the
+    /// metadata is missing, malformed (out of bounds), or otherwise unusable,
+    /// returns `DEFAULT_DISPLAY_DECIMALS` with `is_fallback = true`.
+    ///
+    /// This lookup is display-only and must never be used to scale settlement
+    /// amounts, which are always integer base units.
+    pub fn get_token_decimals(env: &Env, token: &Address) -> TokenMetadata {
+        let stored: Option<TokenMetadata> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TokenMetadata(token.clone()));
+
+        match stored {
+            Some(metadata) if metadata.decimals <= MAX_TOKEN_DECIMALS => metadata,
+            _ => TokenMetadata {
+                decimals: DEFAULT_DISPLAY_DECIMALS,
+                is_fallback: true,
+            },
+        }
+    }
+
+    /// Remove stored token metadata for display.
+    ///
+    /// After removal, `get_token_decimals` returns the fallback value. This
+    /// never affects settlement amounts.
+    pub fn clear_token_metadata(env: &Env, token: &Address) {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TokenMetadata(token.clone()));
+    }
+
+    /// Format an integer base-unit amount for display using bounded decimals.
+    ///
+    /// This is a display-only helper. It returns the integer part and the
+    /// fractional part (zero-padded to `decimals` digits) as a pair of `u128`
+    /// values, without ever mutating or scaling stored settlement amounts.
+    ///
+    /// The base-unit amount is preserved exactly: `integer * 10^decimals +
+    /// fractional == amount` for all in-bounds decimals.
+    pub fn format_base_units_for_display(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+    ) -> (i128, u128) {
+        let metadata = Self::get_token_decimals(env, token);
+        let decimals = metadata.decimals;
+
+        if amount < 0 {
+            return (amount, 0);
+        }
+
+        let mut scale: i128 = 1;
+        let mut i: u32 = 0;
+        while i < decimals {
+            scale = scale.saturating_mul(10);
+            i += 1;
+        }
+
+        let integer = amount / scale;
+        let fractional = (amount % scale) as u128;
+        (integer, fractional)
+    }
+}
+=======
+
 /// Price feed data structure for external oracle integration.
 ///
 /// This struct contains real-time price data from an oracle (e.g., Pyth Network).
@@ -1175,6 +1313,96 @@ mod tests {
         env.mock_all_auths();
         PriceFeedAdapter::init_oracle(env, &admin, pyth, 300, 100).unwrap();
         admin
+    }
+
+    #[test]
+    fn token_metadata_bounds_are_enforced() {
+        let env = Env::default();
+        let token = Address::generate(&env);
+
+        // In-bounds decimals are stored and returned without fallback.
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 6).unwrap();
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert_eq!(meta.decimals, 6);
+        assert!(!meta.is_fallback);
+
+        // Boundary values are accepted.
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 0).unwrap();
+        assert_eq!(TokenMetadataAdapter::get_token_decimals(&env, &token).decimals, 0);
+        TokenMetadataAdapter::set_token_metadata(&env, &token, MAX_TOKEN_DECIMALS).unwrap();
+        assert_eq!(
+            TokenMetadataAdapter::get_token_decimals(&env, &token).decimals,
+            MAX_TOKEN_DECIMALS
+        );
+
+        // Out-of-bounds decimals are rejected and do not overwrite stored metadata.
+        let err = TokenMetadataAdapter::set_token_metadata(&env, &token, MAX_TOKEN_DECIMALS + 1);
+        assert_eq!(err, Err(PredifiError::InvalidData));
+        assert_eq!(
+            TokenMetadataAdapter::get_token_decimals(&env, &token).decimals,
+            MAX_TOKEN_DECIMALS
+        );
+    }
+
+    #[test]
+    fn missing_token_metadata_uses_fallback() {
+        let env = Env::default();
+        let token = Address::generate(&env);
+
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert_eq!(meta.decimals, DEFAULT_DISPLAY_DECIMALS);
+        assert!(meta.is_fallback);
+    }
+
+    #[test]
+    fn malformed_token_metadata_uses_fallback() {
+        let env = Env::default();
+        let token = Address::generate(&env);
+
+        // Simulate malformed/out-of-bounds stored metadata.
+        env.storage().persistent().set(
+            &DataKey::TokenMetadata(token.clone()),
+            &TokenMetadata {
+                decimals: MAX_TOKEN_DECIMALS + 5,
+                is_fallback: false,
+            },
+        );
+
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert_eq!(meta.decimals, DEFAULT_DISPLAY_DECIMALS);
+        assert!(meta.is_fallback);
+    }
+
+    #[test]
+    fn changed_token_decimals_do_not_alter_settlement_amounts() {
+        let env = Env::default();
+        let token = Address::generate(&env);
+
+        // Settlement amount is an integer base-unit value.
+        let settlement_amount: i128 = 1_234_567_890;
+
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 6).unwrap();
+        let (int_a, frac_a) =
+            TokenMetadataAdapter::format_base_units_for_display(&env, &token, settlement_amount);
+        assert_eq!(int_a * 1_000_000 + frac_a as i128, settlement_amount);
+
+        // Changing display metadata must not change the base-unit amount.
+        TokenMetadataAdapter::set_token_metadata(&env, &token, 2).unwrap();
+        let (int_b, frac_b) =
+            TokenMetadataAdapter::format_base_units_for_display(&env, &token, settlement_amount);
+        assert_eq!(int_b * 100 + frac_b as i128, settlement_amount);
+
+        // Clearing metadata falls back to default decimals but preserves amount.
+        TokenMetadataAdapter::clear_token_metadata(&env, &token);
+        let meta = TokenMetadataAdapter::get_token_decimals(&env, &token);
+        assert!(meta.is_fallback);
+        let (int_c, frac_c) =
+            TokenMetadataAdapter::format_base_units_for_display(&env, &token, settlement_amount);
+        let mut scale: i128 = 1;
+        for _ in 0..DEFAULT_DISPLAY_DECIMALS {
+            scale *= 10;
+        }
+        assert_eq!(int_c * scale + frac_c as i128, settlement_amount);
     }
 
     #[test]
