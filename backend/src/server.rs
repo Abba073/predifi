@@ -704,12 +704,22 @@ where
         ),
     }
 
-    // Abort workers before closing the pool so they cannot race it.
-    fetcher_handle.abort();
-    listener_handle.abort();
-    notifications_handle.abort();
-    notification_outbox_handle.abort();
-    revocation_purge_handle.abort();
+    // Bound worker shutdown by one shared deadline, then abort stragglers
+    // before closing the pool so they cannot race it (#420).
+    let aborted = shutdown::stop_workers_within(
+        vec![
+            ("price_fetcher", fetcher_handle),
+            ("stellar_listener", listener_handle),
+            ("notification_sweep", notifications_handle),
+            ("notification_outbox", notification_outbox_handle),
+            ("token_revocation_purge", revocation_purge_handle),
+        ],
+        Duration::from_secs(2),
+    )
+    .await;
+    if !aborted.is_empty() {
+        warn!(workers = ?aborted, "workers aborted at shutdown deadline");
+    }
 
     // Close the pool after aborting workers.
     shutdown::with_shutdown_timeout(drain_timeout, "database pool close", pool.close()).await;

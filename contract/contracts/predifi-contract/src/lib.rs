@@ -15,6 +15,8 @@ mod admin;
 #[cfg(test)]
 mod upgrade_migration_tests;
 #[cfg(test)]
+mod upgrade_approval_tests;
+#[cfg(test)]
 mod boundary_edge_case_tests;
 pub mod bootstrap;
 mod constants;
@@ -497,6 +499,17 @@ pub enum PredifiError {
     /// The oracle target price specified in a price condition is invalid
     /// (e.g. zero, negative, or out of representable range).
     InvalidTargetPrice = 240,
+    // ── Reviewed contract upgrades (250-254, issue #417) ─────────────────────
+    /// `upgrade_contract` was called with no pending proposal for the hash.
+    UpgradeNotProposed = 250,
+    /// The review delay (`UPGRADE_TIMELOCK_SECONDS`) has not yet elapsed.
+    UpgradeTimelockActive = 251,
+    /// The proposal outlived `UPGRADE_PROPOSAL_TTL_SECONDS` and must be re-proposed.
+    UpgradeProposalExpired = 252,
+    /// The supplied Wasm hash differs from the proposed (reviewed) hash.
+    UpgradeHashMismatch = 253,
+    /// The rationale is empty or longer than `MAX_UPGRADE_RATIONALE_LEN`.
+    InvalidUpgradeRationale = 254,
 }
 
 /// Convert errors raised by the shared `safe_math` / `payouts` helpers into the
@@ -1382,6 +1395,18 @@ pub enum DataKey {
     /// Snapshot of the previous fee (before a pending change) for rollback:
     /// `FeeSnapshot` -> `u32`.
     FeeSnapshot,
+    /// Pending reviewed upgrade: `PendingUpgrade` -> `UpgradeProposal` (#417).
+    PendingUpgrade,
+}
+
+/// A proposed contract upgrade awaiting its review delay (#417).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposal {
+    pub wasm_hash: BytesN<32>,
+    pub rationale: String,
+    pub proposed_by: Address,
+    pub proposed_at: u64,
 }
 
 /// Represents a user's individual stake in a prediction market.
@@ -2205,6 +2230,27 @@ pub struct RefundClaimedEvent {
 #[contracttype(export = false)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpgradeEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+}
+
+/// Emitted when an upgrade is proposed for review (#417).
+#[contractevent(topics = ["upgrade_proposed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposedEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub rationale: String,
+    pub executable_after: u64,
+    pub expires_at: u64,
+}
+
+/// Emitted when a pending upgrade is cancelled (#417).
+#[contractevent(topics = ["upgrade_cancelled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelledEvent {
     pub admin: Address,
     pub new_wasm_hash: BytesN<32>,
 }

@@ -172,6 +172,8 @@ pub const EVENT_SCHEMAS_V1: &[EventSchemaEntry] = &[
     EventSchemaEntry { topic: "refund_policy_applied", field_count: 2 },
     EventSchemaEntry { topic: "refund_pool_settled", field_count: 2 },
     EventSchemaEntry { topic: "upgrade", field_count: 2 },
+    EventSchemaEntry { topic: "upgrade_proposed", field_count: 5 },
+    EventSchemaEntry { topic: "upgrade_cancelled", field_count: 2 },
     EventSchemaEntry { topic: "contract_upgraded", field_count: 2 },
     EventSchemaEntry { topic: "oracle_init", field_count: 2 },
     EventSchemaEntry { topic: "price_feed_updated", field_count: 2 },

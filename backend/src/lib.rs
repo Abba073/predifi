@@ -8,8 +8,10 @@
 pub mod api_versioning;
 pub mod abuse;
 pub mod cache_coalesce;
+pub mod client_quota;
 pub mod categories;
 pub mod config;
+pub mod config_docs;
 pub mod constants;
 pub mod content_reports;
 pub mod cors;
