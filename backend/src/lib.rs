@@ -6,6 +6,10 @@
 // source of truth.
 
 pub mod api_versioning;
+pub mod cancellation;
+pub mod dlq_replay;
+pub mod field_freshness;
+pub mod indexer_replay;
 pub mod abuse;
 pub mod cache_coalesce;
 pub mod categories;
