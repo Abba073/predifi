@@ -325,6 +325,217 @@ pub struct FeeInfo {
     pub referral_fee_bps: u32,
 }
 
+// ── Protocol revenue by originating market (#415) ─────────────────────────────
+
+/// Query parameters for `GET /api/v1/pools/:id/revenue`.
+#[derive(Debug, Deserialize)]
+pub struct MarketRevenueQuery {
+    /// Optional inclusive lower bound (unix seconds) on the originating event.
+    #[serde(default)]
+    pub from: Option<i64>,
+    /// Optional inclusive upper bound (unix seconds) on the originating event.
+    #[serde(default)]
+    pub to: Option<i64>,
+}
+
+/// Per-market protocol revenue view, reconciled against token movements and
+/// treasury totals.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MarketRevenueResponse {
+    /// Market (pool) the revenue originated from.
+    pub pool_id: i64,
+    /// Total protocol fees collected from this market, in input units.
+    pub fee_total: i64,
+    /// Portion of `fee_total` allocated to referrers.
+    pub referral_total: i64,
+    /// Portion of `fee_total` retained by the treasury.
+    pub treasury_total: i64,
+    /// Sum of observed token movements attributed to this market.
+    pub token_movement_total: i64,
+    /// Treasury ledger total attributed to this market.
+    pub treasury_ledger_total: i64,
+    /// `true` when fees, referrals, token movements and treasury totals agree.
+    pub reconciled: bool,
+    /// Human-readable reconciliation status (`reconciled` / `mismatch`).
+    pub reconciliation_status: String,
+    /// Absolute discrepancy between fees and token movements, if any.
+    pub fee_movement_delta: i64,
+    /// Absolute discrepancy between treasury share and treasury ledger, if any.
+    pub treasury_ledger_delta: i64,
+}
+
+/// Errors produced while building the per-market revenue view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarketRevenueError {
+    /// The pool id is not a positive identifier.
+    InvalidPoolId,
+    /// The requested time window is inverted (`from > to`).
+    InvalidRange,
+    /// The pool does not exist.
+    NotFound,
+}
+
+impl std::fmt::Display for MarketRevenueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MarketRevenueError::InvalidPoolId => write!(f, "pool id must be positive"),
+            MarketRevenueError::InvalidRange => write!(f, "from must not be greater than to"),
+            MarketRevenueError::NotFound => write!(f, "pool not found"),
+        }
+    }
+}
+
+/// Validate the request shape for the per-market revenue view.
+pub fn validate_market_revenue_request(
+    pool_id: i64,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<(), MarketRevenueError> {
+    if pool_id <= 0 {
+        return Err(MarketRevenueError::InvalidPoolId);
+    }
+    if let (Some(from), Some(to)) = (from, to) {
+        if from > to {
+            return Err(MarketRevenueError::InvalidRange);
+        }
+    }
+    Ok(())
+}
+
+/// Build the auditable per-market revenue view from raw aggregates.
+///
+/// The referral allocation is capped at the fee total so a misconfigured
+/// referral rate can never produce a negative treasury share. Reconciliation
+/// compares the fee total against observed token movements and the treasury
+/// share against the treasury ledger total.
+pub fn build_market_revenue(
+    pool_id: i64,
+    fee_total: i64,
+    referral_total: i64,
+    token_movement_total: i64,
+    treasury_ledger_total: i64,
+) -> MarketRevenueResponse {
+    let fee_total = fee_total.max(0);
+    let referral_total = referral_total.clamp(0, fee_total);
+    let treasury_total = fee_total - referral_total;
+    let fee_movement_delta = (fee_total - token_movement_total).abs();
+    let treasury_ledger_delta = (treasury_total - treasury_ledger_total).abs();
+    let reconciled = fee_movement_delta == 0 && treasury_ledger_delta == 0;
+    MarketRevenueResponse {
+        pool_id,
+        fee_total,
+        referral_total,
+        treasury_total,
+        token_movement_total,
+        treasury_ledger_total,
+        reconciled,
+        reconciliation_status: if reconciled {
+            "reconciled".to_string()
+        } else {
+            "mismatch".to_string()
+        },
+        fee_movement_delta,
+        treasury_ledger_delta,
+    }
+}
+
+/// `GET /api/v1/pools/:id/revenue` — auditable per-market protocol revenue.
+///
+/// Aggregates protocol fees, referral allocations, token movements and
+/// treasury totals for a single originating market and reports whether they
+/// reconcile.
+pub async fn get_market_revenue_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+    Query(query): Query<MarketRevenueQuery>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if let Err(error) = validate_market_revenue_request(pool_id, query.from, query.to) {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            error.to_string(),
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let exists: Option<(i64,)> = match sqlx::query_as("SELECT id FROM pools WHERE id = $1")
+        .bind(pool_id)
+        .fetch_optional(db)
+        .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::error!(error = %error, pool_id, "failed to load pool for revenue view");
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to load market revenue",
+            )
+            .into_response();
+        }
+    };
+    if exists.is_none() {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    }
+
+    let from = query.from.unwrap_or(i64::MIN);
+    let to = query.to.unwrap_or(i64::MAX);
+
+    let aggregates: Result<(i64, i64, i64, i64), sqlx::Error> = sqlx::query_as(
+        "SELECT \
+         COALESCE(SUM(fee_amount), 0)::BIGINT, \
+         COALESCE(SUM(referral_amount), 0)::BIGINT, \
+         COALESCE(SUM(token_movement_amount), 0)::BIGINT, \
+         COALESCE(SUM(treasury_amount), 0)::BIGINT \
+         FROM protocol_revenue_events \
+         WHERE pool_id = $1 AND occurred_at >= $2 AND occurred_at <= $3",
+    )
+    .bind(pool_id)
+    .bind(from)
+    .bind(to)
+    .fetch_one(db)
+    .await;
+
+    match aggregates {
+        Ok((fee_total, referral_total, token_movement_total, treasury_ledger_total)) => {
+            let view = build_market_revenue(
+                pool_id,
+                fee_total,
+                referral_total,
+                token_movement_total,
+                treasury_ledger_total,
+            );
+            ApiResponse::success(view).into_response()
+        }
+        Err(error) => {
+            tracing::error!(error = %error, pool_id, "failed to aggregate market revenue");
+            ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                "failed to load market revenue",
+            )
+            .into_response()
+        }
+    }
+}
+
 /// `GET /api/v1/health` health-check endpoint.
 pub async fn health(State(state): State<AppState>) -> axum::response::Response {
     use axum::http::StatusCode;
@@ -6181,6 +6392,142 @@ mod quote_tests {
     fn quote_state_from_json_rejects_missing_status() {
         let value = serde_json::json!({ "updated_at": 1_000 });
         assert!(quote_state_from_json(7, &value).is_none());
+    }
+
+    #[test]
+    fn market_revenue_reconciles_when_totals_agree() {
+        let view = build_market_revenue(7, 1_000, 200, 1_000, 800);
+        assert_eq!(view.pool_id, 7);
+        assert_eq!(view.fee_total, 1_000);
+        assert_eq!(view.referral_total, 200);
+        assert_eq!(view.treasury_total, 800);
+        assert!(view.reconciled);
+        assert_eq!(view.reconciliation_status, "reconciled");
+        assert_eq!(view.fee_movement_delta, 0);
+        assert_eq!(view.treasury_ledger_delta, 0);
+    }
+
+    #[test]
+    fn market_revenue_reports_mismatch_deltas() {
+        let view = build_market_revenue(7, 1_000, 200, 900, 700);
+        assert!(!view.reconciled);
+        assert_eq!(view.reconciliation_status, "mismatch");
+        assert_eq!(view.fee_movement_delta, 100);
+        assert_eq!(view.treasury_ledger_delta, 100);
+    }
+
+    #[test]
+    fn market_revenue_caps_referral_at_fee_total() {
+        let view = build_market_revenue(7, 100, 500, 100, 0);
+        assert_eq!(view.referral_total, 100);
+        assert_eq!(view.treasury_total, 0);
+        assert!(view.reconciled);
+    }
+
+    #[test]
+    fn market_revenue_clamps_negative_aggregates() {
+        let view = build_market_revenue(7, -50, -10, 0, 0);
+        assert_eq!(view.fee_total, 0);
+        assert_eq!(view.referral_total, 0);
+        assert_eq!(view.treasury_total, 0);
+        assert!(view.reconciled);
+    }
+
+    #[test]
+    fn market_revenue_request_validation() {
+        assert_eq!(
+            validate_market_revenue_request(0, None, None),
+            Err(MarketRevenueError::InvalidPoolId)
+        );
+        assert_eq!(
+            validate_market_revenue_request(-1, None, None),
+            Err(MarketRevenueError::InvalidPoolId)
+        );
+        assert_eq!(
+            validate_market_revenue_request(7, Some(200), Some(100)),
+            Err(MarketRevenueError::InvalidRange)
+        );
+        assert!(validate_market_revenue_request(7, Some(100), Some(200)).is_ok());
+        assert!(validate_market_revenue_request(7, Some(100), Some(100)).is_ok());
+        assert!(validate_market_revenue_request(7, None, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn market_revenue_handler_rejects_invalid_pool_id() {
+        let state = AppState {
+            config: Arc::new(Config::default_for_test()),
+            cache: PriceCache::new(),
+            pool_cache: PoolCache::default(),
+            market_reads: market_reads_cache(&RedisCache::disabled()),
+            redis: RedisCache::disabled(),
+            db: None,
+            metrics: Arc::new(crate::metrics::Metrics::new().expect("metrics must initialize in tests")),
+            event_bus: crate::ws::EventBus::new(),
+            abuse: Arc::new(AbuseController::from_config(&Config::default_for_test())),
+        };
+        let response = get_market_revenue_handler(
+            State(state),
+            Path(0),
+            Query(MarketRevenueQuery {
+                from: None,
+                to: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn market_revenue_handler_rejects_inverted_range() {
+        let state = AppState {
+            config: Arc::new(Config::default_for_test()),
+            cache: PriceCache::new(),
+            pool_cache: PoolCache::default(),
+            market_reads: market_reads_cache(&RedisCache::disabled()),
+            redis: RedisCache::disabled(),
+            db: None,
+            metrics: Arc::new(crate::metrics::Metrics::new().expect("metrics must initialize in tests")),
+            event_bus: crate::ws::EventBus::new(),
+            abuse: Arc::new(AbuseController::from_config(&Config::default_for_test())),
+        };
+        let response = get_market_revenue_handler(
+            State(state),
+            Path(7),
+            Query(MarketRevenueQuery {
+                from: Some(200),
+                to: Some(100),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn market_revenue_handler_requires_database() {
+        let state = AppState {
+            config: Arc::new(Config::default_for_test()),
+            cache: PriceCache::new(),
+            pool_cache: PoolCache::default(),
+            market_reads: market_reads_cache(&RedisCache::disabled()),
+            redis: RedisCache::disabled(),
+            db: None,
+            metrics: Arc::new(crate::metrics::Metrics::new().expect("metrics must initialize in tests")),
+            event_bus: crate::ws::EventBus::new(),
+            abuse: Arc::new(AbuseController::from_config(&Config::default_for_test())),
+        };
+        let response = get_market_revenue_handler(
+            State(state),
+            Path(7),
+            Query(MarketRevenueQuery {
+                from: None,
+                to: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
 
