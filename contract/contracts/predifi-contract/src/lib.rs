@@ -98,10 +98,35 @@ mod oracle_bond_tests;
 mod settlement_quote_tests;
 #[cfg(test)]
 mod token_metadata_tests;
+mod outcome_id;
+mod capability_registry;
+mod claim_expiry;
+mod emergency_cancel;
+#[cfg(test)]
+mod outcome_id_tests;
+#[cfg(test)]
+mod capability_registry_tests;
+#[cfg(test)]
+mod claim_expiry_tests;
+#[cfg(test)]
+mod emergency_cancel_tests;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
     Address, BytesN, Env, IntoVal, String, Symbol, SymbolStr, TryFromVal, Vec,
+};
+
+pub use outcome_id::{OutcomeId, OutcomeIdError};
+pub use capability_registry::{
+    CapabilityRegistry, CapabilityRegistryError, ContractCapabilities, FeatureFlag,
+    CAPABILITY_REGISTRY_VERSION,
+};
+pub use claim_expiry::{
+    ClaimDeadline, ClaimExpiryError, ClaimExpiryPolicy, DEFAULT_CLAIM_WINDOW_SECONDS,
+    MAX_OUTAGE_EXTENSION_SECONDS,
+};
+pub use emergency_cancel::{
+    EmergencyCancelError, EmergencyCancelReceipt, EmergencyCancelSummary,
 };
 
 pub use bootstrap::{validate_bootstrap_depth, BootstrapError};
@@ -1982,6 +2007,46 @@ pub struct PoolCanceledEvent {
     pub operator: Address,
 }
 
+/// Emitted when an emergency cancellation is executed for a pool.
+///
+/// Carries the full compensation summary so indexers can reconcile refunds,
+/// retained fees, and referral reversals without replaying state.
+#[contractevent(topics = ["emergency_canceled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCanceledEvent {
+    pub pool_id: u64,
+    pub caller: Address,
+    pub reason: String,
+    pub total_refunded: i128,
+    pub total_fees_retained: i128,
+    pub total_referrals_reversed: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a pool's claim deadline is extended due to an outage.
+#[contractevent(topics = ["claim_deadline_extended"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimDeadlineExtendedEvent {
+    pub pool_id: u64,
+    pub previous_deadline: u64,
+    pub new_deadline: u64,
+    pub extension_seconds: u64,
+    pub timestamp: u64,
+}
+
+/// Emitted when residual unclaimed funds are swept after the claim deadline.
+#[contractevent(topics = ["unclaimed_funds_swept"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnclaimedFundsSweptEvent {
+    pub pool_id: u64,
+    pub amount: i128,
+    pub recipient: Address,
+    pub timestamp: u64,
+}
+
 #[contractevent(topics = ["pool_disputed"])]
 #[contracttype(export = false)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3710,6 +3775,130 @@ impl PredifiContract {
         env.storage()
             .instance()
             .set(&DataKey::FeeScheduleVersion, &next);
+    }
+
+    // ── Issue #409: stable semantic outcome identifiers ──────────────────────
+
+    /// Derive the canonical [`OutcomeId`] for a pool outcome.
+    ///
+    /// The identifier is a deterministic hash over `(pool_id, outcome_index)`
+    /// so that off-chain consumers can address outcomes without relying on
+    /// positional indexes alone.
+    pub fn outcome_id(env: Env, pool_id: u64, outcome_index: u32) -> OutcomeId {
+        outcome_id::derive_outcome_id(&env, pool_id, outcome_index)
+    }
+
+    /// Resolve an [`OutcomeId`] back to its `(pool_id, outcome_index)` pair.
+    pub fn resolve_outcome_id(env: Env, id: OutcomeId) -> Result<(u64, u32), PredifiError> {
+        outcome_id::resolve_outcome_id(&env, &id).map_err(|_| PredifiError::InvalidOutcome)
+    }
+
+    // ── Issue #410: claim expiry and unclaimed-funds disposition ─────────────
+
+    /// Return the claim deadline for a resolved or canceled pool.
+    pub fn get_claim_deadline(env: Env, pool_id: u64) -> Result<u64, PredifiError> {
+        claim_expiry::get_claim_deadline(&env, pool_id)
+    }
+
+    /// Extend a pool's claim deadline after a documented outage.
+    ///
+    /// Restricted to the Admin role. The extension is capped by
+    /// [`MAX_OUTAGE_EXTENSION_SECONDS`] and emits
+    /// [`ClaimDeadlineExtendedEvent`].
+    pub fn extend_claim_deadline(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+        extension_seconds: u64,
+    ) -> Result<u64, PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let new_deadline =
+            claim_expiry::extend_claim_deadline(&env, pool_id, extension_seconds)?;
+        ClaimDeadlineExtendedEvent {
+            pool_id,
+            previous_deadline: new_deadline.saturating_sub(extension_seconds),
+            new_deadline,
+            extension_seconds,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(new_deadline)
+    }
+
+    /// Sweep residual unclaimed funds to the treasury after the claim deadline.
+    ///
+    /// Restricted to the Admin role. Conservation is enforced by the
+    /// underlying module: the swept amount never exceeds the residual escrow.
+    pub fn sweep_unclaimed_funds(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+    ) -> Result<i128, PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let (amount, recipient) = claim_expiry::sweep_unclaimed_funds(&env, pool_id)?;
+        UnclaimedFundsSweptEvent {
+            pool_id,
+            amount,
+            recipient,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(amount)
+    }
+
+    // ── Issue #414: emergency cancellation compensation ──────────────────────
+
+    /// Emergency-cancel a pool and atomically compensate all participants.
+    ///
+    /// Refunds every stake, reverses referral accruals, and retains protocol
+    /// fees according to the documented compensation semantics. Emits
+    /// [`EmergencyCanceledEvent`] with the full summary.
+    pub fn emergency_cancel_pool(
+        env: Env,
+        caller: Address,
+        pool_id: u64,
+        reason: String,
+    ) -> Result<EmergencyCancelSummary, PredifiError> {
+        caller.require_auth();
+        Self::require_role(&env, &caller, 1)?;
+        let summary = emergency_cancel::emergency_cancel_pool(&env, pool_id, &reason)?;
+        EmergencyCanceledEvent {
+            pool_id,
+            caller,
+            reason,
+            total_refunded: summary.total_refunded,
+            total_fees_retained: summary.total_fees_retained,
+            total_referrals_reversed: summary.total_referrals_reversed,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(summary)
+    }
+
+    // ── Issue #416: contract capability registry ─────────────────────────────
+
+    /// Publish the versioned capability registry for this release artifact.
+    ///
+    /// Integrations should call this before interacting with the contract to
+    /// discover supported entry points, limits, and optional features.
+    pub fn get_capability_registry(env: Env) -> CapabilityRegistry {
+        capability_registry::build_registry(&env)
+    }
+
+    /// Verify that the deployed code matches the expected release artifact.
+    ///
+    /// Returns `Err(PredifiError::CapabilityMismatch)` when the on-chain
+    /// registry version or artifact hash does not match the caller's
+    /// expectation.
+    pub fn verify_capability_registry(
+        env: Env,
+        expected_version: u32,
+        expected_hash: BytesN<32>,
+    ) -> Result<bool, PredifiError> {
+        capability_registry::verify_registry(&env, expected_version, &expected_hash)
+            .map_err(|_| PredifiError::CapabilityMismatch)
     }
 
     // ── Creator bonds (issue #413) ────────────────────────────────────────────

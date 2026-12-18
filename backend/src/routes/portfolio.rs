@@ -131,6 +131,15 @@ pub struct ClaimableRewardRow {
     pub status: String,
     pub tx_link: Option<String>,
     pub simulation_error: Option<String>,
+    /// Claim deadline (RFC 3339) after which the claim expires (#410).
+    pub claim_deadline: Option<String>,
+    /// True when the claim deadline has passed and funds are unclaimed (#410).
+    pub expired: bool,
+    /// Disposition of residual funds once expired: "unclaimed", "swept",
+    /// "returned", or "governance_pending" (#410).
+    pub residual_disposition: Option<String>,
+    /// Governance decision reference authorizing residual disposition (#410).
+    pub governance_decision_ref: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,6 +147,20 @@ pub struct ClaimableRewardsResponse {
     pub address: String,
     pub rows: Vec<ClaimableRewardRow>,
     pub next_cursor: Option<String>,
+    /// Summary of residual/unclaimed funds disposition for this address (#410).
+    pub residual_sweep_status: ResidualSweepStatus,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResidualSweepStatus {
+    /// "none", "pending", "swept", or "governance_pending".
+    pub status: String,
+    /// Total unclaimed amount pending disposition (decimal string, exact).
+    pub unclaimed_amount: String,
+    /// Number of expired claims awaiting disposition.
+    pub expired_claim_count: u32,
+    /// Governance decision reference, when one has been recorded.
+    pub governance_decision_ref: Option<String>,
 }
 
 const MAX_CLAIM_LIMIT: u32 = 100;
@@ -160,7 +183,7 @@ async fn get_claimable_rewards(
         .await
         .map_err(AppError::from_db)?;
 
-    let rows = page
+    let rows: Vec<ClaimableRewardRow> = page
         .rows
         .into_iter()
         .map(|r| ClaimableRewardRow {
@@ -172,13 +195,25 @@ async fn get_claimable_rewards(
             status: r.status,
             tx_link: r.tx_link,
             simulation_error: r.simulation_error,
+            claim_deadline: r.claim_deadline,
+            expired: r.expired,
+            residual_disposition: r.residual_disposition,
+            governance_decision_ref: r.governance_decision_ref,
         })
         .collect();
+
+    let residual_sweep_status = ResidualSweepStatus {
+        status: page.residual_sweep_status.status,
+        unclaimed_amount: page.residual_sweep_status.unclaimed_amount,
+        expired_claim_count: page.residual_sweep_status.expired_claim_count,
+        governance_decision_ref: page.residual_sweep_status.governance_decision_ref,
+    };
 
     Ok(Json(ClaimableRewardsResponse {
         address,
         rows,
         next_cursor: page.next_cursor,
+        residual_sweep_status,
     }))
 }
 
@@ -202,6 +237,12 @@ pub struct SimulatedClaim {
     pub outcome: String,
     pub estimated_amount: String,
     pub status: String,
+    /// Claim deadline (RFC 3339) after which the claim expires (#410).
+    pub claim_deadline: Option<String>,
+    /// True when the claim deadline has passed and funds are unclaimed (#410).
+    pub expired: bool,
+    /// Disposition of residual funds once expired (#410).
+    pub residual_disposition: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -244,6 +285,9 @@ async fn post_simulate_claims(
             outcome: r.outcome,
             estimated_amount: r.estimated_amount,
             status: r.status,
+            claim_deadline: r.claim_deadline,
+            expired: r.expired,
+            residual_disposition: r.residual_disposition,
         })
         .collect();
 
@@ -279,6 +323,33 @@ pub struct ClaimReconciliationResponse {
     pub status: String,
     pub position_id: Option<String>,
     pub settlement_event_id: Option<String>,
+    /// Claim deadline (RFC 3339) after which the claim expires (#410).
+    pub claim_deadline: Option<String>,
+    /// True when the claim deadline has passed and funds are unclaimed (#410).
+    pub expired: bool,
+    /// Disposition of residual funds once expired (#410).
+    pub residual_disposition: Option<String>,
+    /// Governance decision reference authorizing residual disposition (#410).
+    pub governance_decision_ref: Option<String>,
+    /// Compensation entries applied when the claim was emergency-cancelled (#414).
+    pub emergency_cancellation_compensation: Vec<EmergencyCancellationCompensation>,
+}
+
+/// Per-participant compensation entry for an emergency cancellation (#414).
+#[derive(Debug, Serialize)]
+pub struct EmergencyCancellationCompensation {
+    /// Participant role: "buyer", "seller", "referrer", or "treasury".
+    pub participant_role: String,
+    /// Participant address, when applicable.
+    pub participant_address: Option<String>,
+    /// Refund amount returned to the participant (decimal string, exact).
+    pub refund_amount: String,
+    /// Fee amount retained or returned (decimal string, exact).
+    pub fee_amount: String,
+    /// Referral amount credited (decimal string, exact).
+    pub referral_amount: String,
+    /// Event identifier emitted for this compensation entry.
+    pub event_id: Option<String>,
 }
 
 async fn get_claim_reconciliation(
@@ -295,6 +366,19 @@ async fn get_claim_reconciliation(
         .map_err(AppError::from_db)?
         .ok_or_else(|| AppError::not_found("claim transaction not found"))?;
 
+    let emergency_cancellation_compensation = record
+        .emergency_cancellation_compensation
+        .into_iter()
+        .map(|c| EmergencyCancellationCompensation {
+            participant_role: c.participant_role,
+            participant_address: c.participant_address,
+            refund_amount: c.refund_amount,
+            fee_amount: c.fee_amount,
+            referral_amount: c.referral_amount,
+            event_id: c.event_id,
+        })
+        .collect();
+
     Ok(Json(ClaimReconciliationResponse {
         address,
         claim_tx: record.claim_tx,
@@ -305,6 +389,11 @@ async fn get_claim_reconciliation(
         status: record.status,
         position_id: record.position_id,
         settlement_event_id: record.settlement_event_id,
+        claim_deadline: record.claim_deadline,
+        expired: record.expired,
+        residual_disposition: record.residual_disposition,
+        governance_decision_ref: record.governance_decision_ref,
+        emergency_cancellation_compensation,
     }))
 }
 
@@ -348,7 +437,7 @@ async fn get_activity_csv(
     out.push_str(&format!("# schema_version={}\n", CSV_SCHEMA_VERSION));
     out.push_str(&format!("# network={}\n", csv_escape(&network)));
     out.push_str(
-        "schema_version,network,timestamp,event_type,market_id,outcome,asset,amount,decimals,tx_hash,position_id,source_event_id\n",
+        "schema_version,network,timestamp,event_type,market_id,outcome,asset,amount,decimals,tx_hash,position_id,source_event_id,claim_deadline,residual_disposition,compensation_role,refund_amount,fee_amount,referral_amount\n",
     );
 
     for row in page.rows {
@@ -365,6 +454,12 @@ async fn get_activity_csv(
             row.tx_hash,
             row.position_id,
             row.source_event_id,
+            row.claim_deadline.unwrap_or_default(),
+            row.residual_disposition.unwrap_or_default(),
+            row.compensation_role.unwrap_or_default(),
+            row.refund_amount.unwrap_or_default(),
+            row.fee_amount.unwrap_or_default(),
+            row.referral_amount.unwrap_or_default(),
         ];
         let line = fields
             .iter()

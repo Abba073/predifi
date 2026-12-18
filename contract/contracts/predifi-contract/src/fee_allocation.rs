@@ -126,6 +126,152 @@ pub fn claimable_for<K: Eq>(allocations: &[FeeAllocation<K>], key: &K) -> i128 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// Emergency-cancellation compensation (issue #414)
+// ---------------------------------------------------------------------------
+//
+// Approved policy for emergency cancellation:
+//
+// * Protocol fees charged on the cancelled pool are waived in full and
+//   reversed to the participants pro-rata to their escrowed contributions.
+//   The reversal is computed with the same deterministic largest-remainder
+//   allocator used for fee attribution, so `sum(reversals) == fee_pool`
+//   exactly and no unit of escrow is created or destroyed.
+// * Referral accruals attributable to the cancelled pool are reversed in
+//   full.  A referrer's accrued balance is reduced by the reversed amount;
+//   any shortfall (accrual already claimed) is recorded as a settlement
+//   obligation rather than silently dropped, so the ledger stays balanced.
+// * The compensation path must be atomic: the caller applies the returned
+//   deltas in a single transaction and rejects the whole operation if any
+//   conservation check fails.
+
+/// Result of reversing a protocol fee pool back to participants.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeReversal<K> {
+    /// Per-participant refund of the waived protocol fee, ordered by key.
+    pub refunds: Vec<FeeAllocation<K>>,
+    /// Total fee amount reversed (equals the input fee pool).
+    pub total_reversed: i128,
+}
+
+/// Reverse `fee_pool` back to `participants` pro-rata to their escrowed
+/// contributions.  This is the fee-waiver leg of emergency cancellation.
+///
+/// Conservation invariant: `total_allocated(&reversal.refunds) == fee_pool`.
+/// A zero fee pool yields an empty refund list and `total_reversed == 0`.
+pub fn reverse_fees_for_emergency_cancellation<K: Ord + Clone>(
+    fee_pool: i128,
+    participants: &[ProviderInput<K>],
+) -> Result<FeeReversal<K>, FeeAllocationError> {
+    if fee_pool < 0 {
+        return Err(FeeAllocationError::InvalidAmount);
+    }
+    if fee_pool == 0 {
+        return Ok(FeeReversal {
+            refunds: Vec::new(),
+            total_reversed: 0,
+        });
+    }
+    let refunds = allocate_fees(fee_pool, participants)?;
+    debug_assert_eq!(total_allocated(&refunds), fee_pool);
+    Ok(FeeReversal {
+        refunds,
+        total_reversed: fee_pool,
+    })
+}
+
+/// Outcome of reversing a single referral accrual.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReferralReversal {
+    /// Amount removed from the referrer's accrued (unclaimed) balance.
+    pub debited_from_accrued: i128,
+    /// Portion of the reversal that could not be debited because the accrual
+    /// was already claimed; recorded as a settlement obligation.
+    pub settlement_obligation: i128,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferralReversalError {
+    /// The accrual to reverse is negative.
+    InvalidAmount,
+    /// The referrer's accrued balance is negative.
+    InvalidBalance,
+}
+
+/// Reverse `accrual` for a referrer whose current unclaimed balance is
+/// `accrued_balance`.
+///
+/// Invariant: `debited_from_accrued + settlement_obligation == accrual`, and
+/// `debited_from_accrued <= accrued_balance`.  The caller must apply the
+/// debit and record the settlement obligation in the same transaction as the
+/// escrow refunds so the compensation path stays atomic.
+pub fn reverse_referral_accrual(
+    accrual: i128,
+    accrued_balance: i128,
+) -> Result<ReferralReversal, ReferralReversalError> {
+    if accrual < 0 {
+        return Err(ReferralReversalError::InvalidAmount);
+    }
+    if accrued_balance < 0 {
+        return Err(ReferralReversalError::InvalidBalance);
+    }
+    let debited = accrual.min(accrued_balance);
+    let settlement = accrual - debited;
+    debug_assert_eq!(debited + settlement, accrual);
+    Ok(ReferralReversal {
+        debited_from_accrued: debited,
+        settlement_obligation: settlement,
+    })
+}
+
+/// Aggregate compensation plan for an emergency cancellation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCompensation<K> {
+    /// Pro-rata refunds of the waived protocol fee.
+    pub fee_refunds: Vec<FeeAllocation<K>>,
+    /// Total fee amount reversed.
+    pub total_fees_reversed: i128,
+    /// Total referral accrual reversed across all referrers.
+    pub total_referral_reversed: i128,
+    /// Portion of referral reversal recorded as settlement obligations.
+    pub total_settlement_obligations: i128,
+}
+
+/// Build the full compensation plan for an emergency cancellation.
+///
+/// `referral_accruals` is a list of `(accrual, accrued_balance)` pairs, one
+/// per affected referrer.  The plan is pure: it performs no state mutation,
+/// so the caller can validate conservation and then apply every leg
+/// atomically.
+pub fn plan_emergency_compensation<K: Ord + Clone>(
+    fee_pool: i128,
+    participants: &[ProviderInput<K>],
+    referral_accruals: &[(i128, i128)],
+) -> Result<EmergencyCompensation<K>, FeeAllocationError> {
+    let reversal = reverse_fees_for_emergency_cancellation(fee_pool, participants)?;
+
+    let mut total_referral_reversed: i128 = 0;
+    let mut total_settlement_obligations: i128 = 0;
+    for &(accrual, balance) in referral_accruals {
+        let outcome = reverse_referral_accrual(accrual, balance)
+            .map_err(|_| FeeAllocationError::InvalidAmount)?;
+        total_referral_reversed = total_referral_reversed
+            .checked_add(accrual)
+            .ok_or(FeeAllocationError::Overflow)?;
+        total_settlement_obligations = total_settlement_obligations
+            .checked_add(outcome.settlement_obligation)
+            .ok_or(FeeAllocationError::Overflow)?;
+    }
+
+    debug_assert_eq!(total_allocated(&reversal.refunds), reversal.total_reversed);
+    Ok(EmergencyCompensation {
+        fee_refunds: reversal.refunds,
+        total_fees_reversed: reversal.total_reversed,
+        total_referral_reversed,
+        total_settlement_obligations,
+    })
+}
+
 /// A market-scoped view of protocol fee attribution (issue #415).
 ///
 /// Each record ties an allocation to the market/pool that originated the fee,

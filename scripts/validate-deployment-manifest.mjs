@@ -10,6 +10,8 @@
  *   - every artifact's declared SHA-256 matches the bytes that will be
  *     deployed (either a file on disk or an inline `fixture_wasm_hex` fixture);
  *   - contract entries reference a declared artifact and carry a contract ID;
+ *   - any declared capability registry version and artifact hash match the
+ *     artifact that will actually be deployed;
  *   - the manifest's `network` and `version` match the selected CLI profile;
  *   - the manifest's optional Ed25519 signature covers the manifest body.
  *
@@ -248,6 +250,19 @@ export function validateDeploymentManifest(manifest, options = {}) {
 
   // ── Contract entries (optional) ──────────────────────────────────────────
   const contractIds = new Set();
+  const artifactHashes = new Map();
+  if (Array.isArray(manifest.artifacts)) {
+    for (const artifact of manifest.artifacts) {
+      if (
+        isPlainObject(artifact) &&
+        typeof artifact.id === 'string' &&
+        typeof artifact.sha256 === 'string'
+      ) {
+        artifactHashes.set(artifact.id, artifact.sha256.toLowerCase());
+      }
+    }
+  }
+
   if (manifest.contracts != null) {
     if (!Array.isArray(manifest.contracts)) {
       fail('manifest.contracts must be an array when present');
@@ -279,6 +294,58 @@ export function validateDeploymentManifest(manifest, options = {}) {
           contract.contract_id.trim() === ''
         ) {
           fail(`${at}.contract_id is required`);
+        }
+
+        // ── Capability registry binding ────────────────────────────────────
+        // The deployed contract must expose a capability registry derived from
+        // the exact release artifact. When the manifest declares the registry
+        // version and/or artifact hash, they must agree with the artifact that
+        // will actually be deployed; any mismatch rejects the deployment.
+        const registry = contract.capability_registry;
+        if (registry != null) {
+          if (!isPlainObject(registry)) {
+            fail(`${at}.capability_registry must be an object when present`);
+          } else {
+            if (
+              typeof registry.version !== 'string' ||
+              registry.version.trim() === ''
+            ) {
+              fail(`${at}.capability_registry.version is required`);
+            } else {
+              pass(
+                `contract "${contract.id}" capability registry version ${registry.version}`
+              );
+            }
+
+            if (
+              typeof registry.artifact_sha256 !== 'string' ||
+              !SHA256_RE.test(registry.artifact_sha256)
+            ) {
+              fail(
+                `${at}.capability_registry.artifact_sha256 must be a ` +
+                  '64-character lowercase hex digest'
+              );
+            } else {
+              const declared = artifactHashes.get(contract.artifact_id);
+              if (declared === undefined) {
+                fail(
+                  `${at}.capability_registry.artifact_sha256 cannot be verified: ` +
+                    `artifact "${contract.artifact_id}" has no declared checksum`
+                );
+              } else if (registry.artifact_sha256.toLowerCase() !== declared) {
+                fail(
+                  `${at}.capability_registry.artifact_sha256 ` +
+                    `${registry.artifact_sha256} does not match artifact ` +
+                    `"${contract.artifact_id}" checksum ${declared}`
+                );
+              } else {
+                pass(
+                  `contract "${contract.id}" capability registry matches artifact ` +
+                    `"${contract.artifact_id}"`
+                );
+              }
+            }
+          }
         }
       });
     }

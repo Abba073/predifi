@@ -53,8 +53,26 @@ export interface Pool {
   token: string;
   /** Settled outcome, or `null` while the pool is still open. */
   result: string | null;
+  /**
+   * Stable semantic identifier of the settled outcome, or `null` while the
+   * pool is still open. Decoupled from positional outcome indexes so that
+   * outcome identity survives reordering or re-indexing.
+   */
+  result_outcome_id?: string | null;
   /** Optional market description. */
   description?: string;
+  /**
+   * Claim deadline as a Unix timestamp (seconds). After this deadline,
+   * unclaimed funds become eligible for the governance-approved residual
+   * sweep. Absent when the backend does not report a deadline.
+   */
+  claim_deadline?: number | null;
+  /**
+   * Whether the pool was emergency-cancelled. When `true`, all participants
+   * are compensated per the emergency-cancellation semantics (refunds, fees,
+   * and referrals) and the pool cannot be settled normally.
+   */
+  emergency_cancelled?: boolean;
   /**
    * When the indexer last mirrored this pool's on-chain state, as an ISO
    * timestamp. Absent when the backend doesn't report it (e.g. the indexer
@@ -70,9 +88,14 @@ export interface Pool {
  * `stake` is the chain-authoritative per-outcome balance mirrored by the
  * indexer; `odds` is a backend-derived price. When the two disagree with the
  * chain, the chain wins and the UI must show the on-chain stake.
+ *
+ * `outcome_id` is the stable semantic identifier for the outcome; `outcome`
+ * is the legacy positional index retained for backwards compatibility.
  */
 export interface OutcomeOdds {
   outcome: number;
+  /** Stable semantic identifier for this outcome (canonical encoding). */
+  outcome_id?: string;
   stake: number;
   odds: number;
 }
@@ -81,8 +104,103 @@ export interface OutcomeOdds {
 export interface PoolDetail extends Pool {
   odds: OutcomeOdds[];
   outcome_descriptions?: string[];
+  /** Stable semantic identifiers for each outcome, in positional order. */
+  outcome_ids?: string[];
   /** Prediction count derived client-side from live WS updates when available. */
   prediction_count?: number;
+}
+
+/**
+ * Compensation breakdown for an emergency-cancelled pool.
+ *
+ * Every participant is made whole atomically: principal is refunded, fees
+ * are returned, and referral rewards are settled. The sum of all compensation
+ * components must equal the pool's escrowed total (conservation invariant).
+ */
+export interface EmergencyCancellationCompensation {
+  pool_id: number;
+  /** Total principal refunded across all participants, in base units. */
+  refunded_principal: number;
+  /** Total fees returned across all participants, in base units. */
+  refunded_fees: number;
+  /** Total referral rewards settled, in base units. */
+  referral_rewards: number;
+  /** Total escrowed amount conserved by the cancellation, in base units. */
+  total_conserved: number;
+  /** When the cancellation was executed, as an ISO timestamp. */
+  cancelled_at: string;
+  /** Transaction hash of the cancellation, when available. */
+  tx_hash?: string | null;
+}
+
+/** Response body of `GET /api/v1/pools/:id/emergency-cancellation`. */
+export interface EmergencyCancellationResponse {
+  pool_id: number;
+  cancelled: boolean;
+  compensation: EmergencyCancellationCompensation | null;
+}
+
+/**
+ * Residual (unclaimed) funds disposition for a pool past its claim deadline.
+ *
+ * `swept` is `true` once the governance-approved sweep has moved residual
+ * funds; `residual_amount` is the unclaimed balance in base units.
+ */
+export interface ResidualFundsDisposition {
+  pool_id: number;
+  claim_deadline: number | null;
+  residual_amount: number;
+  swept: boolean;
+  swept_at?: string | null;
+  sweep_tx_hash?: string | null;
+  /** Recipient of swept funds (e.g. treasury address), when swept. */
+  sweep_recipient?: string | null;
+}
+
+/** Response body of `GET /api/v1/pools/:id/residual-funds`. */
+export interface ResidualFundsResponse {
+  pool_id: number;
+  disposition: ResidualFundsDisposition;
+}
+
+/**
+ * A single entry in the contract capability registry.
+ *
+ * Derived from the exact release artifact so integrations can verify that
+ * the deployed code matches the expected version and feature set.
+ */
+export interface CapabilityEntry {
+  /** Versioned entry point name, e.g. `"claim"` or `"emergency_cancel"`. */
+  entry_point: string;
+  /** Semantic version of the entry point contract. */
+  version: string;
+  /** Whether the entry point is available on the deployed code. */
+  enabled: boolean;
+  /** Optional feature flags supported by this entry point. */
+  features?: string[];
+}
+
+/** Limits published by the capability registry. */
+export interface CapabilityLimits {
+  max_outcomes?: number;
+  max_claim_deadline_extension_seconds?: number;
+  min_stake?: number;
+  max_stake?: number;
+  [key: string]: number | undefined;
+}
+
+/** Response body of `GET /api/v1/capabilities`. */
+export interface CapabilityRegistry {
+  /** Contract/release version the registry was derived from. */
+  contract_version: string;
+  /** Hash of the exact release artifact, used to reject mismatched code. */
+  artifact_hash: string;
+  /** Versioned entry points exposed by the deployed contract. */
+  entry_points: CapabilityEntry[];
+  /** Published limits for integrations. */
+  limits: CapabilityLimits;
+  /** Optional features supported by the deployed contract. */
+  optional_features?: string[];
 }
 
 /** Response body of `GET /api/v1/pools`. */
@@ -342,6 +460,213 @@ export async function fetchPoolById(id: string | number, timeout?: number): Prom
   return fetchPoolDetail(poolDetailUrl(id), timeout);
 }
 
+/** Cache key / URL for a pool's emergency-cancellation compensation. */
+export function emergencyCancellationUrl(poolId: number | string): string {
+  return `${API_BASE_URL}/api/v1/pools/${poolId}/emergency-cancellation`;
+}
+
+/** Cache key / URL for a pool's residual-funds disposition. */
+export function residualFundsUrl(poolId: number | string): string {
+  return `${API_BASE_URL}/api/v1/pools/${poolId}/residual-funds`;
+}
+
+/** Cache key / URL for the contract capability registry. */
+export function capabilitiesUrl(): string {
+  return `${API_BASE_URL}/api/v1/capabilities`;
+}
+
+function normalizeEmergencyCompensation(raw: unknown): EmergencyCancellationCompensation | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const poolId = asFiniteNumber(obj.pool_id);
+  if (poolId == null) return null;
+
+  return {
+    pool_id: poolId,
+    refunded_principal: asFiniteNumber(obj.refunded_principal) ?? 0,
+    refunded_fees: asFiniteNumber(obj.refunded_fees) ?? 0,
+    referral_rewards: asFiniteNumber(obj.referral_rewards) ?? 0,
+    total_conserved: asFiniteNumber(obj.total_conserved) ?? 0,
+    cancelled_at: typeof obj.cancelled_at === "string" ? obj.cancelled_at : "",
+    tx_hash: typeof obj.tx_hash === "string" ? obj.tx_hash : null,
+  };
+}
+
+/**
+ * Fetch the emergency-cancellation compensation breakdown for a pool.
+ *
+ * @param url - A URL produced by {@link emergencyCancellationUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchEmergencyCancellation(
+  url: string,
+  timeout?: number,
+): Promise<EmergencyCancellationResponse> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load emergency cancellation (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid emergency cancellation response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const payload =
+    record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : record;
+
+  const poolId = asFiniteNumber(payload.pool_id);
+  if (poolId == null) {
+    throw new ApiError("Invalid emergency cancellation response shape", 500);
+  }
+
+  const rawCompensation = payload.compensation ?? payload;
+  const compensation = normalizeEmergencyCompensation(rawCompensation);
+
+  return {
+    pool_id: poolId,
+    cancelled: payload.cancelled === true || compensation !== null,
+    compensation,
+  };
+}
+
+/**
+ * Fetch the residual-funds disposition for a pool.
+ *
+ * @param url - A URL produced by {@link residualFundsUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchResidualFunds(
+  url: string,
+  timeout?: number,
+): Promise<ResidualFundsResponse> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load residual funds (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid residual funds response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const payload =
+    record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : record;
+  const dispositionRaw =
+    payload.disposition && typeof payload.disposition === "object"
+      ? (payload.disposition as Record<string, unknown>)
+      : payload;
+
+  const poolId = asFiniteNumber(dispositionRaw.pool_id ?? payload.pool_id);
+  if (poolId == null) {
+    throw new ApiError("Invalid residual funds response shape", 500);
+  }
+
+  return {
+    pool_id: poolId,
+    disposition: {
+      pool_id: poolId,
+      claim_deadline: asFiniteNumber(dispositionRaw.claim_deadline),
+      residual_amount: asFiniteNumber(dispositionRaw.residual_amount) ?? 0,
+      swept: dispositionRaw.swept === true,
+      swept_at: typeof dispositionRaw.swept_at === "string" ? dispositionRaw.swept_at : null,
+      sweep_tx_hash:
+        typeof dispositionRaw.sweep_tx_hash === "string" ? dispositionRaw.sweep_tx_hash : null,
+      sweep_recipient:
+        typeof dispositionRaw.sweep_recipient === "string"
+          ? dispositionRaw.sweep_recipient
+          : null,
+    },
+  };
+}
+
+function normalizeCapabilityEntry(raw: unknown): CapabilityEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.entry_point !== "string" || obj.entry_point === "") return null;
+
+  return {
+    entry_point: obj.entry_point,
+    version: typeof obj.version === "string" ? obj.version : "",
+    enabled: obj.enabled !== false,
+    features: Array.isArray(obj.features)
+      ? obj.features.filter((f): f is string => typeof f === "string")
+      : undefined,
+  };
+}
+
+/**
+ * Fetch the contract capability registry.
+ *
+ * Integrations should compare `artifact_hash` against the expected release
+ * artifact and reject mismatched deployed code.
+ *
+ * @param url - A URL produced by {@link capabilitiesUrl}.
+ * @param timeout - Optional timeout in milliseconds. Defaults to DEFAULT_REQUEST_TIMEOUT.
+ * @throws {ApiError} When the response status is not 2xx or the shape is invalid.
+ * @throws {TimeoutError} When the request exceeds the timeout.
+ */
+export async function fetchCapabilities(
+  url: string,
+  timeout?: number,
+): Promise<CapabilityRegistry> {
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, timeout);
+
+  if (!res.ok) {
+    throw new ApiError(`Failed to load capability registry (HTTP ${res.status})`, res.status);
+  }
+
+  const body = await res.json();
+  if (!body || typeof body !== "object") {
+    throw new ApiError("Invalid capability registry response shape", 500);
+  }
+
+  const record = body as Record<string, unknown>;
+  const payload =
+    record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : record;
+
+  if (typeof payload.contract_version !== "string" || typeof payload.artifact_hash !== "string") {
+    throw new ApiError("Invalid capability registry response shape", 500);
+  }
+
+  const rawEntries = Array.isArray(payload.entry_points) ? payload.entry_points : [];
+  const entry_points = rawEntries
+    .map(normalizeCapabilityEntry)
+    .filter((e): e is CapabilityEntry => e !== null);
+
+  const limits: CapabilityLimits = {};
+  if (payload.limits && typeof payload.limits === "object") {
+    for (const [key, value] of Object.entries(payload.limits as Record<string, unknown>)) {
+      const numeric = asFiniteNumber(value);
+      if (numeric != null) limits[key] = numeric;
+    }
+  }
+
+  return {
+    contract_version: payload.contract_version,
+    artifact_hash: payload.artifact_hash,
+    entry_points,
+    limits,
+    optional_features: Array.isArray(payload.optional_features)
+      ? payload.optional_features.filter((f): f is string => typeof f === "string")
+      : undefined,
+  };
+}
+
 /**
  * Live event pushed over `/api/v1/ws`.
  *
@@ -354,6 +679,8 @@ export interface PoolLiveEvent {
   pool_id: number;
   user_address?: string;
   outcome?: number;
+  /** Stable semantic identifier of the outcome, when the event references one. */
+  outcome_id?: string;
   amount?: number;
 }
 
@@ -365,7 +692,14 @@ export interface PoolLiveEvent {
  * chronological activity log and never treat them as a substitute for a
  * fresh chain read (see `docs/data-ownership.md`).
  */
-export type MarketEventType = "creation" | "trade" | "close" | "resolution" | "claim";
+export type MarketEventType =
+  | "creation"
+  | "trade"
+  | "close"
+  | "resolution"
+  | "claim"
+  | "emergency_cancellation"
+  | "residual_sweep";
 
 /** Event types the timeline knows how to render. */
 export const MARKET_EVENT_TYPES: readonly MarketEventType[] = [
@@ -374,6 +708,8 @@ export const MARKET_EVENT_TYPES: readonly MarketEventType[] = [
   "close",
   "resolution",
   "claim",
+  "emergency_cancellation",
+  "residual_sweep",
 ];
 
 /**
@@ -399,6 +735,8 @@ export interface MarketEvent {
   user_address: string | null;
   /** Outcome index, when the event references one. */
   outcome: number | null;
+  /** Stable semantic identifier of the outcome, when the event references one. */
+  outcome_id: string | null;
   /** Amount in the token's base units, when the event carries one. */
   amount: number | null;
   /** Ledger/block number, when reported. */
@@ -496,6 +834,7 @@ export function normalizeMarketEvent(raw: unknown): MarketEvent | null {
     timestamp: asTimestamp(obj.timestamp ?? obj.block_time ?? obj.created_at),
     user_address: typeof obj.user_address === "string" ? obj.user_address : null,
     outcome: asFiniteNumber(obj.outcome),
+    outcome_id: typeof obj.outcome_id === "string" ? obj.outcome_id : null,
     amount: asFiniteNumber(obj.amount),
     block_number: asFiniteNumber(obj.block_number),
   };
