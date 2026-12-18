@@ -218,7 +218,106 @@ pub fn build_emergency_cancellation_plan(
     })
 }
 
-/// Full payout breakdown for a single winner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutBreakdown {
+    /// Gross winnings (user_stake * payout_pool / winning_stake).
+    pub winnings: i128,
+    /// Total protocol fee deducted from the pool.
+    pub protocol_fee: i128,
+    /// Net amount transferred to the winner (winnings - user_proportional_fee).
+    pub net_payout: i128,
+}
+
+/// Deterministic settlement quote for a single winner.
+///
+/// This is the read-only counterpart of [`PayoutBreakdown`]: it carries the
+/// same fee, rounding, and payout components plus the eligibility decision
+/// that claim execution would make, without mutating any state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementQuote {
+    /// Whether a claim would currently succeed for this participant.
+    pub eligible: bool,
+    /// Gross winnings (user_stake * payout_pool / winning_stake).
+    pub winnings: i128,
+    /// Total protocol fee deducted from the pool.
+    pub protocol_fee: i128,
+    /// Net amount transferred to the winner.
+    pub net_payout: i128,
+    /// Integer-division dust retained by the protocol.
+    pub dust: i128,
+}
+
+/// Input parameters for the shared settlement computation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementInput {
+    /// User's stake on the winning outcome.
+    pub user_stake: i128,
+    /// Total stake on the winning outcome across all participants.
+    pub winning_stake: i128,
+    /// Total pool stake (all outcomes, including initial liquidity).
+    pub pool_total_stake: i128,
+    /// Protocol fee in basis points.
+    pub fee_bps: i128,
+    /// Whether the pool has already been claimed out.
+    pub already_claimed: bool,
+}
+
+/// Shared deterministic settlement computation used by both claim execution
+/// and the read-only settlement quote view.
+///
+/// Returns `(eligible, PayoutBreakdown, dust)`. Fee, rounding, and eligibility
+/// semantics live here so that a quote can never diverge from a successful
+/// claim.
+pub fn compute_settlement(
+    input: &SettlementInput,
+) -> Result<(bool, PayoutBreakdown, i128), PredifiError> {
+    if input.user_stake < 0 || input.winning_stake <= 0 || input.pool_total_stake < 0 {
+        return Err(PredifiError::InvalidAmount);
+    }
+    let protocol_fee = calculate_protocol_fee(input.pool_total_stake, input.fee_bps)?;
+    let payout_pool = input.pool_total_stake.saturating_sub(protocol_fee);
+    let winnings = input
+        .user_stake
+        .saturating_mul(payout_pool)
+        / input.winning_stake;
+    // User's net payout = winnings (already net of fee since payout_pool is fee-adjusted)
+    let net_payout = winnings;
+    // Dust retained by the protocol from integer-division rounding.
+    let dust = payout_pool.saturating_sub(
+        input
+            .winning_stake
+            .saturating_mul(payout_pool)
+            / input.winning_stake,
+    );
+    let eligible = !input.already_claimed && input.user_stake > 0 && winnings > 0;
+
+    Ok((
+        eligible,
+        PayoutBreakdown {
+            winnings,
+            protocol_fee,
+            net_payout,
+        },
+        dust,
+    ))
+}
+
+/// Read-only settlement quote view.
+///
+/// Shares [`compute_settlement`] with claim execution so the quoted fee,
+/// rounding, eligibility, and payout components match a successful claim.
+pub fn quote_settlement(input: &SettlementInput) -> Result<SettlementQuote, PredifiError> {
+    let (eligible, breakdown, dust) = compute_settlement(input)?;
+    Ok(SettlementQuote {
+        eligible,
+        winnings: breakdown.winnings,
+        protocol_fee: breakdown.protocol_fee,
+        net_payout: breakdown.net_payout,
+        dust,
+    })
+}
+
+/// Input parameters for payout computation.
 =======
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PayoutBreakdown {
@@ -309,23 +408,15 @@ pub fn calculate_referral_amount(
 ///
 /// Returns the full [`PayoutBreakdown`] so callers can audit each component.
 pub fn calculate_claim_payout(input: &PayoutInput) -> Result<PayoutBreakdown, PredifiError> {
-    if input.user_stake < 0 || input.winning_stake <= 0 || input.pool_total_stake < 0 {
-        return Err(PredifiError::InvalidAmount);
-    }
-    let protocol_fee = calculate_protocol_fee(input.pool_total_stake, input.fee_bps)?;
-    let payout_pool = input.pool_total_stake.saturating_sub(protocol_fee);
-    let winnings = input
-        .user_stake
-        .saturating_mul(payout_pool)
-        / input.winning_stake;
-    // User's net payout = winnings (already net of fee since payout_pool is fee-adjusted)
-    let net_payout = winnings;
-
-    Ok(PayoutBreakdown {
-        winnings,
-        protocol_fee,
-        net_payout,
-    })
+    let settlement = SettlementInput {
+        user_stake: input.user_stake,
+        winning_stake: input.winning_stake,
+        pool_total_stake: input.pool_total_stake,
+        fee_bps: input.fee_bps,
+        already_claimed: false,
+    };
+    let (_, breakdown, _) = compute_settlement(&settlement)?;
+    Ok(breakdown)
 }
 
 #[cfg(test)]
@@ -450,5 +541,116 @@ mod tests {
             build_emergency_cancellation_plan(&stakes, 0, &accruals),
             Err(PredifiError::InvalidAmount)
         );
+    }
+
+    #[test]
+    fn test_quote_matches_claim_payout() {
+        let input = PayoutInput {
+            user_stake: 333,
+            winning_stake: 1000,
+            pool_total_stake: 1500,
+            fee_bps: 250,
+        };
+        let breakdown = calculate_claim_payout(&input).unwrap();
+        let quote = quote_settlement(&SettlementInput {
+            user_stake: input.user_stake,
+            winning_stake: input.winning_stake,
+            pool_total_stake: input.pool_total_stake,
+            fee_bps: input.fee_bps,
+            already_claimed: false,
+        })
+        .unwrap();
+        assert!(quote.eligible);
+        assert_eq!(quote.winnings, breakdown.winnings);
+        assert_eq!(quote.protocol_fee, breakdown.protocol_fee);
+        assert_eq!(quote.net_payout, breakdown.net_payout);
+    }
+
+    #[test]
+    fn test_quote_is_deterministic() {
+        let input = SettlementInput {
+            user_stake: 777,
+            winning_stake: 1000,
+            pool_total_stake: 2000,
+            fee_bps: 100,
+            already_claimed: false,
+        };
+        let first = quote_settlement(&input).unwrap();
+        let second = quote_settlement(&input).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn test_quote_zero_stake_is_ineligible() {
+        let quote = quote_settlement(&SettlementInput {
+            user_stake: 0,
+            winning_stake: 1000,
+            pool_total_stake: 1000,
+            fee_bps: 100,
+            already_claimed: false,
+        })
+        .unwrap();
+        assert!(!quote.eligible);
+        assert_eq!(quote.winnings, 0);
+        assert_eq!(quote.net_payout, 0);
+    }
+
+    #[test]
+    fn test_quote_already_claimed_is_ineligible() {
+        let quote = quote_settlement(&SettlementInput {
+            user_stake: 500,
+            winning_stake: 1000,
+            pool_total_stake: 1000,
+            fee_bps: 100,
+            already_claimed: true,
+        })
+        .unwrap();
+        assert!(!quote.eligible);
+        // Components still reflect the deterministic settlement math.
+        assert_eq!(quote.winnings, 495);
+    }
+
+    #[test]
+    fn test_quote_rounding_dust() {
+        // payout_pool = 1000 - 10 = 990; 3 winners of 333 each -> 330 each, dust = 990 - 990 = 0
+        let quote = quote_settlement(&SettlementInput {
+            user_stake: 333,
+            winning_stake: 1000,
+            pool_total_stake: 1000,
+            fee_bps: 100,
+            already_claimed: false,
+        })
+        .unwrap();
+        assert_eq!(quote.winnings, 329);
+        assert_eq!(quote.protocol_fee, 10);
+        assert_eq!(quote.dust, 0);
+    }
+
+    #[test]
+    fn test_quote_fee_cap() {
+        // fee_bps = 10_000 -> entire pool is fee, payout_pool = 0
+        let quote = quote_settlement(&SettlementInput {
+            user_stake: 500,
+            winning_stake: 1000,
+            pool_total_stake: 1000,
+            fee_bps: 10_000,
+            already_claimed: false,
+        })
+        .unwrap();
+        assert_eq!(quote.protocol_fee, 1000);
+        assert_eq!(quote.winnings, 0);
+        assert!(!quote.eligible);
+    }
+
+    #[test]
+    fn test_quote_invalid_fee_rate() {
+        let result = quote_settlement(&SettlementInput {
+            user_stake: 500,
+            winning_stake: 1000,
+            pool_total_stake: 1000,
+            fee_bps: 10_001,
+            already_claimed: false,
+        });
+        assert_eq!(result, Err(PredifiError::InvalidAmount));
     }
 }

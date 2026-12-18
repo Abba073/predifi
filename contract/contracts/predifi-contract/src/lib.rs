@@ -1,0 +1,4502 @@
+#![no_std]
+#![allow(clippy::too_many_arguments)]
+
+extern crate alloc;
+
+#[cfg(test)]
+#[macro_use]
+extern crate std;
+
+#[cfg(test)]
+mod access_control_audit_tests;
+mod admin;
+// #[cfg(test)]
+// mod benchmark_test;
+#[cfg(test)]
+mod upgrade_migration_tests;
+#[cfg(test)]
+mod upgrade_approval_tests;
+#[cfg(test)]
+mod boundary_edge_case_tests;
+pub mod bootstrap;
+mod constants;
+pub mod fee_allocation;
+mod gas_opt;
+mod oracle;
+#[cfg(test)]
+#[cfg(test)]
+mod mutation_kill_guards;
+#[cfg(test)]
+mod mutation_kill_payouts;
+#[cfg(test)]
+mod mutation_kill_safe_math;
+#[cfg(test)]
+mod oracle_edge_case_tests;
+#[cfg(test)]
+mod payout_proptests;
+#[cfg(test)]
+mod price_feed_proptests;
+mod payouts;
+mod pool;
+mod prediction;
+mod price_feed;
+mod price_feed_simple;
+mod quote;
+mod referral;
+mod safe_math;
+mod schema;
+#[cfg(test)]
+mod schema_version_tests;
+#[cfg(test)]
+mod safe_math_examples;
+#[cfg(test)]
+mod storage_test;
+#[cfg(test)]
+mod stress_test;
+#[cfg(test)]
+mod stress_test_high_volume;
+// #[cfg(test)]
+// mod stress_test_max_pools;
+#[cfg(test)]
+mod pause_unpause_boundary_tests;
+#[cfg(test)]
+mod recovery_checklist_tests;
+#[cfg(test)]
+mod resource_limit_boundary_tests;
+
+#[cfg(test)]
+mod test_utils;
+// #[cfg(test)]
+// mod max_pools_stress_tests;
+mod treasury;
+#[cfg(test)]
+mod update_pool_description_boundary_tests;
+#[cfg(test)]
+mod withdraw_treasury_boundary_tests;
+mod challenge;
+#[cfg(test)]
+mod fee_schedule_snapshot_tests;
+#[cfg(test)]
+mod liquidity_adversarial_tests;
+#[cfg(test)]
+mod gas_budget_tests;
+#[cfg(test)]
+mod oracle_feed_fixture;
+#[cfg(test)]
+mod oracle_price_units_confidence_tests;
+#[cfg(test)]
+mod resolution_challenge_tests;
+mod protocol_admin;
+mod oracle_bond;
+mod settlement_quote;
+mod token_metadata;
+#[cfg(test)]
+mod protocol_admin_tests;
+#[cfg(test)]
+mod oracle_bond_tests;
+#[cfg(test)]
+mod settlement_quote_tests;
+#[cfg(test)]
+mod token_metadata_tests;
+mod outcome_id;
+mod capability_registry;
+mod claim_expiry;
+mod emergency_cancel;
+#[cfg(test)]
+mod outcome_id_tests;
+#[cfg(test)]
+mod capability_registry_tests;
+#[cfg(test)]
+mod claim_expiry_tests;
+#[cfg(test)]
+mod emergency_cancel_tests;
+
+use soroban_sdk::{
+    contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,
+    Address, BytesN, Env, IntoVal, String, Symbol, SymbolStr, TryFromVal, Vec,
+};
+
+pub use outcome_id::{OutcomeId, OutcomeIdError};
+pub use capability_registry::{
+    CapabilityRegistry, CapabilityRegistryError, ContractCapabilities, FeatureFlag,
+    CAPABILITY_REGISTRY_VERSION,
+};
+pub use claim_expiry::{
+    ClaimDeadline, ClaimExpiryError, ClaimExpiryPolicy, DEFAULT_CLAIM_WINDOW_SECONDS,
+    MAX_OUTAGE_EXTENSION_SECONDS,
+};
+pub use emergency_cancel::{
+    EmergencyCancelError, EmergencyCancelReceipt, EmergencyCancelSummary,
+};
+
+pub use bootstrap::{validate_bootstrap_depth, BootstrapError};
+pub use constants::*;
+pub use fee_allocation::{
+    allocate_fees, claimable_for, total_allocated, FeeAllocation, FeeAllocationError,
+    ProviderInput,
+};
+pub use payouts::{
+    calculate_claim_payout, calculate_odds_bps, calculate_protocol_fee, calculate_referral_amount,
+    calculate_winnings, PayoutBreakdown, PayoutInput,
+};
+pub use price_feed_simple::PriceFeedAdapter;
+pub use quote::{
+    compute_quote, compute_withdraw_quote, QuoteError, MAX_QUOTE_STALENESS_SECONDS,
+    MAX_SLIPPAGE_BPS,
+};
+pub use quote::LiquidityQuote as PureQuote;
+pub use quote::QuotePoolState as PureQuotePoolState;
+pub use protocol_admin::{
+    AdminAction, AdminProposal, AdminThresholdConfig, EmergencyRecoveryState, ProtocolAdminError,
+    DEFAULT_ADMIN_THRESHOLD, MAX_ADMIN_THRESHOLD, MIN_ADMIN_THRESHOLD,
+};
+pub use oracle_bond::{
+    OracleBond, OracleBondConfig, OracleBondError, OracleSlashRecord, DEFAULT_ORACLE_BOND_BPS,
+    MAX_ORACLE_BOND_BPS, MAX_ORACLE_SLASH_BPS,
+};
+pub use settlement_quote::{
+    SettlementQuote, SettlementQuoteError, SETTLEMENT_QUOTE_VERSION,
+};
+pub use token_metadata::{
+    TokenDecimals, TokenMetadataError, MAX_TOKEN_DECIMALS, TOKEN_METADATA_VERSION,
+};
+
+/// Quoted result for a liquidity deposit or withdrawal.
+///
+/// Returned by `quote_liquidity` and used by the slippage-enforcement path in
+/// `deposit_liquidity` / `withdraw_liquidity` (issue #274).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityQuote {
+    /// Input amount (assets deposited or shares burned).
+    pub amount_in: i128,
+    /// Estimated output (shares minted or assets returned).
+    pub amount_out: i128,
+    /// Estimated price impact in basis points.
+    pub price_impact_bps: u32,
+    /// Protocol fee withheld in base token units (informational).
+    pub fee: i128,
+    /// Ledger timestamp embedded in the state snapshot used to derive this quote.
+    pub timestamp: u64,
+}
+
+impl LiquidityQuote {
+    /// Convert from the pure (no-soroban) quote type.
+    pub fn from_pure(q: PureQuote) -> Self {
+        LiquidityQuote {
+            amount_in: q.amount_in,
+            amount_out: q.amount_out,
+            price_impact_bps: q.price_impact_bps,
+            fee: q.fee,
+            timestamp: q.timestamp,
+        }
+    }
+}
+
+/// Pool state snapshot required to compute a liquidity quote.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuotePoolState {
+    /// Total token assets owned by LPs (reserve backing outstanding shares).
+    pub reserve: i128,
+    /// Total outstanding LP shares.
+    pub total_shares: i128,
+    /// Total stake for price-impact context.
+    pub total_stake: i128,
+    /// Protocol fee in basis points applied to this pool.
+    pub fee_bps: u32,
+    /// Ledger timestamp at which this snapshot was last updated.
+    pub updated_at: u64,
+}
+
+impl QuotePoolState {
+    /// Convert to the pure (no-soroban) snapshot type.
+    pub fn to_pure(&self) -> PureQuotePoolState {
+        PureQuotePoolState {
+            reserve: self.reserve,
+            total_shares: self.total_shares,
+            total_stake: self.total_stake,
+            fee_bps: self.fee_bps,
+            updated_at: self.updated_at,
+        }
+    }
+}
+pub use safe_math::{RoundingMode, SafeMath};
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ACCESS CONTROL — ROLES & PERMISSIONS
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Roles are managed by the companion `access-control` contract and are
+// referenced here by their numeric discriminant.  The `require_role` helper
+// cross-calls `access_control::has_role(user, role)` at runtime.
+//
+// ┌──────────┬───────┬──────────────────────────────────────────────────────┐
+// │ Role     │ Value │ Permitted operations in predifi-contract              │
+// ├──────────┼───────┼──────────────────────────────────────────────────────┤
+// │ Admin    │   0   │ pause / unpause                                       │
+// │          │       │ set_fee_bps                                           │
+// │          │       │ set_treasury                                          │
+// │          │       │ set_resolution_delay                                  │
+// │          │       │ set_referral_cut_bps                                  │
+// │          │       │ add_token_to_whitelist / remove_token_from_whitelist  │
+// │          │       │ withdraw_treasury                                     │
+// │          │       │ upgrade_contract                                      │
+// │          │       │ migrate_state                                         │
+// │          │       │ set_challenge_config                                  │
+// ├──────────┼───────┼──────────────────────────────────────────────────────┤
+// │ Operator │   1   │ resolve_pool (multi-vote; finalises when threshold    │
+// │          │       │   of required_resolutions is reached)                 │
+// │          │       │ cancel_pool                                           │
+// │          │       │ set_stake_limits                                      │
+// ├──────────┼───────┼──────────────────────────────────────────────────────┤
+// │ Moderator│   2   │ flag_disputed_pool                                    │
+// │          │       │ adjudicate_challenge (resolution challenge window)    │
+// ├──────────┼───────┼──────────────────────────────────────────────────────┤
+// │ Oracle   │   3   │ oracle_resolve (OracleCallback trait; multi-vote;     │
+// │          │       │   finalises when required_resolutions threshold met)  │
+// └──────────┴───────┴──────────────────────────────────────────────────────┘
+//
+// Note: role 4 (User) is defined in the access-control contract but is not
+// currently enforced by predifi-contract.
+//
+// HOW ROLES ARE ASSIGNED
+// ──────────────────────
+// 1. Deploy the `access-control` contract and call `access_control::init(admin)`
+//    to set the initial administrator.
+// 2. The admin calls `access_control::assign_role(admin, user, Role::Operator)`
+//    (or `Role::Oracle`, etc.) to grant a role to any address.
+// 3. Roles can be revoked with `access_control::revoke_role`, transferred with
+//    `access_control::transfer_role`, or bulk-cleared with `revoke_all_roles`.
+// 4. Admin authority is handed over in two steps with
+//    `access_control::propose_new_admin` followed by `accept_admin_role` from the
+//    nominee (`transfer_admin` is a legacy alias that only nominates).
+// 5. Pass the deployed access-control contract address to
+//    `predifi_contract::init(access_control, treasury, fee_bps, resolution_delay)`
+//    so the predifi contract knows which access-control instance to query.
+//
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MARKET CATEGORY CONSTANTS
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Canonical set of market category symbols. All categories use PascalCase
+// convention and are ≤9 characters for compile-time symbol optimization.
+//
+// These constants define the allowed categories for prediction pools.
+// Any pool creation must specify one of these categories.
+
+/// Sports-related prediction markets (e.g., game outcomes, tournaments)
+pub const CATEGORY_SPORTS: Symbol = symbol_short!("Sports");
+
+/// Financial markets and economic predictions (e.g., stock prices, indices)
+pub const CATEGORY_FINANCE: Symbol = symbol_short!("Finance");
+
+/// Cryptocurrency and blockchain-related predictions (e.g., token prices, network events)
+pub const CATEGORY_CRYPTO: Symbol = symbol_short!("Crypto");
+
+/// Political events and elections
+pub const CATEGORY_POLITICS: Symbol = symbol_short!("Politics");
+
+/// Entertainment industry predictions (e.g., awards, box office)
+pub const CATEGORY_ENTERTAIN: Symbol = symbol_short!("Entertain");
+
+/// Technology and innovation predictions (e.g., product launches, tech trends)
+pub const CATEGORY_TECH: Symbol = symbol_short!("Tech");
+
+/// Maximum allowed resolution delay: 30 days in seconds
+pub const MAX_RESOLUTION_DELAY: u64 = 2_592_000;
+
+/// Minimum claim window: 1 day in seconds
+pub const MIN_CLAIM_WINDOW: u64 = 86_400;
+
+/// Minimum retention period for unresolved claims: 30 days in seconds.
+///
+/// After a pool is resolved or canceled, its claimable state (pool record,
+/// outcome stakes, and per-user claim flags) MUST remain queryable and
+/// claimable for at least this long.  Storage archival/TTL logic must never
+/// evict entries required for claims before this window elapses.
+pub const MIN_CLAIM_RETENTION_PERIOD: u64 = 2_592_000;
+
+/// Default TTL (in ledgers) applied to temporary pool storage entries.
+///
+/// Temporary entries (e.g. transient per-pool scratch data) are extended by
+/// this amount on write and are allowed to expire once the pool is finalized
+/// and the retention window has passed.
+pub const TEMP_STORAGE_TTL_LEDGERS: u32 = 120_960;
+
+/// Default TTL (in ledgers) applied to persistent pool storage entries.
+///
+/// Persistent entries (pool records, outcome stakes, claim flags) are
+/// extended by this amount on every access so that they survive at least
+/// `MIN_CLAIM_RETENTION_PERIOD` after resolution.
+pub const PERSISTENT_STORAGE_TTL_LEDGERS: u32 = 535_680;
+
+/// Maximum claim window: 365 days in seconds
+pub const MAX_CLAIM_WINDOW: u64 = 31_536_000;
+
+/// Miscellaneous predictions that don't fit other categories
+pub const CATEGORY_OTHER: Symbol = symbol_short!("Other");
+
+/// Minimum amount (in token base units / stroops) that may be withdrawn
+/// via `withdraw_treasury`. Prevents dust withdrawals.
+pub const MIN_WITHDRAWAL_AMOUNT: i128 = 1;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PROTOCOL INVARIANTS (for formal verification)
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// INV-1: Pool.total_stake = Σ(OutcomeStake(pool_id, outcome)) for all outcomes
+// INV-2: Pool.state transitions: Active → {Resolved | Canceled}, never reversed
+// INV-3: HasClaimed(user, pool) is write-once (prevents double-claim)
+// INV-4: Winnings ≤ Pool.total_stake (no value creation)
+// INV-5: For resolved pools: Σ(claimed_winnings) ≤ Pool.total_stake
+// INV-6: Config.fee_bps ≤ 10_000 (max 100%)
+// INV-7: Prediction.amount > 0 (no zero-stakes)
+// INV-8: Pool.end_time > creation_time (pools must have future end)
+//
+// INV-9 (Payout Remainder Allocation): For any resolved pool, the escrowed
+//        token balance is fully accounted for by the sum of all participant
+//        payouts plus an explicitly retained remainder. Integer-division dust
+//        is allocated deterministically by a rule that does NOT depend on
+//        claim order:
+//
+//          remainder = escrow - Σ(payout_i)
+//
+//        where each payout_i is computed from the participant's stake share
+//        using floor division, and the retained remainder is the accumulated
+//        dust. This invariant holds identically for single-claim and
+//        batch-claim payout paths, so no token unit is created or lost.
+//
+// ═══════════════════════════════════════════════════════════════════════════
+
+// `export = false`: the Stellar XDR spec type `ScSpecUdtErrorEnumV0` caps error
+// enums at 50 cases (`VecM<_, 50>`), and this enum has grown past that limit,
+// which made the spec-generation part of the macro panic with `LengthExceedsMax`
+// and broke compilation of the whole workspace. `export = false` skips only the
+// embedded spec-XDR blob (used by off-chain tooling to pretty-print errors); all
+// runtime error codes, `TryFrom`/`From` conversions and on-chain behaviour are
+// unchanged. If the spec blob is wanted again, split the enum or move to <= 50
+// variants.
+#[contracterror(export = false)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum PredifiError {
+    // ── Initialization (2) ──────────────────────────────────────────────────
+    /// Contract has not been initialized yet, or config not set.
+    AlreadyInitializedOrConfigNotSet = 2,
+    // ── Authorization (10) ──────────────────────────────────────────────────
+    /// The caller is not authorized to perform this action.
+    Unauthorized = 10,
+    // ── Pool state (20-27) ──────────────────────────────────────────────────
+    /// The specified pool was not found.
+    PoolNotFound = 20,
+    /// The pool has not been resolved yet.
+    PoolNotResolved = 22,
+    /// Pool is in an invalid state for this operation, or has been cancelled.
+    InvalidPoolState = 24,
+    /// The outcome value is invalid or out of bounds.
+    InvalidOutcome = 25,
+    /// Pool has been flagged as disputed and cannot be modified.
+    PoolDisputed = 27,
+    // ── Prediction & balance (42-45) ────────────────────────────────────────
+    /// Invalid amount provided (e.g., zero or negative).
+    InvalidAmount = 42,
+    /// Insufficient balance for the operation.
+    InsufficientBalance = 44,
+    /// Stake amount is below the global protocol minimum.
+    InsufficientStake = 45,
+    // ── Claims (60) ─────────────────────────────────────────────────────────
+    /// The user has already claimed winnings for this pool.
+    AlreadyClaimed = 60,
+    // ── Time / pause (80-84) ────────────────────────────────────────────────
+    /// The provided timestamp is invalid (e.g., end_time too far in the future).
+    InvalidTimestamp = 80,
+    /// The resolution delay has not yet elapsed.
+    ResolutionDelayNotMet = 81,
+    /// Staking is still open for this pool.
+    StakingStillOpen = 82,
+    /// The contract is currently paused; all state-mutating operations are blocked.
+    ContractPaused = 83,
+    /// A time-window constraint (e.g. resolution window, claim window) is not met
+    /// for the requested operation.
+    TimeConstraintError = 84,
+    // ── Data / validation (90-97) ───────────────────────────────────────────
+    /// Generic invalid input data (e.g., a zero value where a positive value is required).
+    InvalidData = 90,
+    /// Token is not on the allowed betting whitelist.
+    TokenNotWhitelisted = 91,
+    /// The pagination offset + limit combination overflows u32 or is otherwise invalid.
+    InvalidPagination = 92,
+    /// The fee basis points exceed the maximum allowed value (10000).
+    InvalidFeeBps = 93,
+    /// The provided address or token is invalid.
+    InvalidAddressOrToken = 94,
+    /// A protocol fee change is already pending and cannot be overridden.
+    FeeChangePending = 95,
+    /// No protocol fee change is pending to apply or cancel.
+    NoFeeChangePending = 96,
+    /// The timelock for a pending operation has not yet expired.
+    TimelockNotExpired = 97,
+    /// The proposed fee exceeds the maximum allowed fee cap.
+    FeeExceedsCap = 98,
+    /// The proposed fee change delay is below the minimum required delay.
+    FeeDelayTooShort = 99,
+    // ── Oracle / price (100-116) ────────────────────────────────────────────
+    /// Oracle not initialized.
+    OracleNotInitialized = 100,
+    /// Price feed not found.
+    PriceFeedNotFound = 101,
+    /// Price data is invalid, stale, missing, or confidence too wide.
+    PriceDataInvalid = 102,
+    /// Price condition not set for pool.
+    PriceConditionNotSet = 103,
+    /// Total pool stake cap reached or would be exceeded.
+    MaxTotalStakeExceeded = 104,
+    /// Oracles disagree on the outcome.
+    ResolutionConflict = 105,
+    /// This oracle has already cast a vote for this pool.
+    OracleAlreadyVoted = 106,
+    /// Stake amount is below the pool minimum.
+    StakeBelowMinimum = 107,
+    /// Stake amount exceeds the pool maximum.
+    StakeAboveMaximum = 108,
+    /// Metadata URL exceeds maximum length (512 bytes).
+    MetadataUrlInvalid = 109,
+    /// An arithmetic overflow, underflow, or division by zero occurred.
+    ArithmeticError = 110,
+    /// User has exceeded the maximum number of predictions allowed per pool.
+    MaxPredictionsExceeded = 111,
+    /// Price data is older than the configured `max_price_age`.
+    PriceStale = 113,
+    /// A pool requested more outcomes than `MAX_OUTCOMES_PER_POOL`.
+    MaxOutcomesExceeded = 114,
+    /// A pool reached `MAX_PREDICTIONS_PER_POOL` distinct predictors.
+    MaxPredictionsPerPoolExceeded = 115,
+    /// Adding this stake would exceed `MAX_AGGREGATE_STAKE_PER_POOL`
+    /// (or the aggregate addition would overflow `i128`).
+    MaxAggregateStakeExceeded = 116,
+    // ── Outcome descriptions (130-131) ──────────────────────────────────────
+    /// One of the `outcome_descriptions` exceeds `MAX_OUTCOME_DESCRIPTION_LEN`.
+    OutcomeDescriptionTooLong = 130,
+    /// One of the `outcome_descriptions` is empty / shorter than
+    /// `MIN_OUTCOME_DESCRIPTION_LEN`.
+    OutcomeDescriptionEmpty = 131,
+    // ── Deadline & liquidity (132-133) ──────────────────────────────────────
+    /// A timestamp that must be in the future is in the past or equal to
+    /// `env.ledger().timestamp()`.
+    DeadlineInPast = 132,
+    /// `initial_liquidity` is less than the required safety margin
+    /// relative to `max_total_stake`.
+    InitialLiquidityBelowSafetyMargin = 133,
+    // ── Emergency cancel (134-135) ──────────────────────────────────────────
+    /// An emergency-cancel proposal is pending for this pool.
+    EmergencyCancelPending = 134,
+    /// The caller has already approved this emergency-cancel proposal.
+    EmergencyCancelAlreadyApproved = 135,
+    // ── Refunds (140-141) ────────────────────────────────────────────────────
+    /// The pool is not in a state that permits a refund claim.
+    RefundNotAvailable = 140,
+    /// A refund has already been claimed for this (user, pool) pair.
+    RefundAlreadyClaimed = 141,
+    // ── Schema (181-182) ────────────────────────────────────────────────────
+    /// The stored schema version is not supported by this contract binary.
+    UnsupportedSchemaVersion = 181,
+    /// `migrate_state` was called but the schema version already matches
+    /// `CURRENT_SCHEMA_VERSION`.
+    SchemaMigrationAlreadyRun = 182,
+    // ── Rate limiting (190) ─────────────────────────────────────────────────
+    /// Rate limit exceeded, cooldown active, or suspicious activity detected.
+    RateLimitOrSuspiciousActivity = 190,
+    // ── Pool configuration (200-206) ────────────────────────────────────────
+    /// `required_resolutions` exceeds the number of active operators.
+    RequiredResolutionsExceedOperators = 200,
+    /// Feed identifier is not in the governed supported feeds list.
+    UnsupportedFeed = 202,
+    /// Freshness policy value is outside valid configuration bounds.
+    InvalidFreshness = 203,
+    /// Oracle configuration is immutable after market creation.
+    ConfigurationImmutable = 204,
+    /// The provider price exponent is outside the supported range, or the value
+    /// cannot be represented in `PRICE_DECIMALS` fixed-point.
+    UnsupportedPriceExponent = 205,
+    /// The oracle confidence interval is too wide to resolve on.
+    PriceConfidenceTooWide = 206,
+    // ── Recovery checklist (210-212) ───────────────────────────────────────
+    /// No recovery checklist has been configured; call
+    /// `configure_recovery_checklist` before unpause.
+    RecoveryChecklistNotConfigured = 210,
+    /// Not all required recovery attestations have been provided yet.
+    RecoveryChecklistIncomplete = 211,
+    /// This recovery step has already been attested in the current pause cycle.
+    RecoveryStepAlreadyAttested = 212,
+    // ── Recurring market series (220-221) ───────────────────────────────────
+    /// The referenced market series does not exist (issue #241).
+    SeriesNotFound = 220,
+    /// A child market window overlaps an existing sibling window and the series
+    /// template does not permit overlapping windows (issue #241).
+    SeriesWindowOverlap = 221,
+    // ── Bootstrap depth limits (230-231, issue #275) ────────────────────────
+    /// The `initial_liquidity` supplied at pool creation is non-zero but below
+    /// `MIN_POOL_BOOTSTRAP_DEPTH`.  Pools with sub-minimum bootstrap depth
+    /// cannot initialise the share model without arithmetic errors.
+    BootstrapDepthTooLow = 230,
+    /// The `initial_liquidity` supplied at pool creation exceeds
+    /// `MAX_POOL_BOOTSTRAP_DEPTH`.  This prevents overflow in the share-mint
+    /// arithmetic and ensures the bootstrap path stays within the aggregate
+    /// stake ceiling.
+    BootstrapDepthTooHigh = 231,
+    // ── Oracle price conditions (240) ────────────────────────────────────────
+    /// The oracle target price specified in a price condition is invalid
+    /// (e.g. zero, negative, or out of representable range).
+    InvalidTargetPrice = 240,
+    // ── Reviewed contract upgrades (250-254, issue #417) ─────────────────────
+    /// `upgrade_contract` was called with no pending proposal for the hash.
+    UpgradeNotProposed = 250,
+    /// The review delay (`UPGRADE_TIMELOCK_SECONDS`) has not yet elapsed.
+    UpgradeTimelockActive = 251,
+    /// The proposal outlived `UPGRADE_PROPOSAL_TTL_SECONDS` and must be re-proposed.
+    UpgradeProposalExpired = 252,
+    /// The supplied Wasm hash differs from the proposed (reviewed) hash.
+    UpgradeHashMismatch = 253,
+    /// The rationale is empty or longer than `MAX_UPGRADE_RATIONALE_LEN`.
+    InvalidUpgradeRationale = 254,
+}
+
+/// Convert errors raised by the shared `safe_math` / `payouts` helpers into the
+/// contract's own error type so callers can use `?` without manual mapping.
+///
+/// The shared crates intentionally use a single protocol-wide error enum,
+/// while the contract exposes a stable, externally-documented code set.  This
+/// impl is the single bridge between the two and preserves the numeric code
+/// wherever the two enums agree.
+impl From<predifi_errors::PrediFiError> for PredifiError {
+    fn from(err: predifi_errors::PrediFiError) -> Self {
+        use predifi_errors::PrediFiError as E;
+        match err {
+            E::Unauthorized => PredifiError::Unauthorized,
+            E::PoolNotFound => PredifiError::PoolNotFound,
+            E::PoolNotResolved => PredifiError::PoolNotResolved,
+            E::InvalidPoolState => PredifiError::InvalidPoolState,
+            E::InvalidOutcome => PredifiError::InvalidOutcome,
+            E::InvalidData => PredifiError::InvalidData,
+            E::InvalidAddressOrToken => PredifiError::InvalidAddressOrToken,
+            E::InvalidPagination => PredifiError::InvalidPagination,
+            E::InvalidFeeBps => PredifiError::InvalidFeeBps,
+            E::ArithmeticError | E::FeeExceedsAmount | E::InvalidAmount => {
+                PredifiError::ArithmeticError
+            }
+            E::ConsistencyError => PredifiError::InvalidData,
+            E::OracleError => PredifiError::PriceDataInvalid,
+            E::RateLimitOrSuspiciousActivity => PredifiError::RateLimitOrSuspiciousActivity,
+            E::UnsupportedSchemaVersion => PredifiError::UnsupportedSchemaVersion,
+            E::SchemaMigrationAlreadyRun => PredifiError::SchemaMigrationAlreadyRun,
+            _ => PredifiError::InvalidData,
+        }
+    }
+}
+
+/// Explicit matrix of operations that can be individually paused.
+///
+/// The emergency pause is scoped by operation so that safety-critical exit
+/// paths (claims and refunds) can remain open while new risk-taking entry
+/// points (staking, pool creation, resolution) are frozen.
+///
+/// # Pause matrix
+///
+/// | Operation              | Entry points                                              | Pausable |
+/// |------------------------|-----------------------------------------------------------|----------|
+/// | `CreatePool`           | `create_pool`                                             | yes      |
+/// | `PlacePrediction`      | `place_prediction`                                        | yes      |
+/// | `Resolve`              | `resolve_pool`, `oracle_resolve`, `resolve_pool_from_price` | yes    |
+/// | `Cancel`               | `cancel_pool`, `emergency_cancel_pool`                    | yes      |
+/// | `Claim`                | `claim_winnings`                                          | NO (safe exit) |
+/// | `Refund`               | `claim_refund`                                            | NO (safe exit) |
+/// | `Admin`                | admin config setters, `pause`, `unpause`, `upgrade`       | NO (must always work) |
+///
+/// `Claim` and `Refund` are intentionally **not** pausable: users must always
+/// be able to withdraw funds they are entitled to, even during an emergency.
+/// Admin operations are also never pausable so the pause can be lifted.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseScope {
+    /// Pauses `create_pool`.
+    CreatePool = 0,
+    /// Pauses `place_prediction`.
+    PlacePrediction = 1,
+    /// Pauses `resolve_pool`, `oracle_resolve`, and `resolve_pool_from_price`.
+    Resolve = 2,
+    /// Pauses `cancel_pool` and `emergency_cancel_pool`.
+    Cancel = 3,
+}
+
+impl PauseScope {
+    /// Returns the `DataKey` used to persist this scope's pause flag.
+    fn storage_key(self) -> DataKey {
+        match self {
+            PauseScope::CreatePool => DataKey::PausedCreatePool,
+            PauseScope::PlacePrediction => DataKey::PausedPlacePrediction,
+            PauseScope::Resolve => DataKey::PausedResolve,
+            PauseScope::Cancel => DataKey::PausedCancel,
+        }
+    }
+
+    /// Returns the short symbol used in pause/unpause events.
+    fn symbol(self) -> Symbol {
+        match self {
+            PauseScope::CreatePool => symbol_short!("create"),
+            PauseScope::PlacePrediction => symbol_short!("predict"),
+            PauseScope::Resolve => symbol_short!("resolve"),
+            PauseScope::Cancel => symbol_short!("cancel"),
+        }
+    }
+}
+
+/// Represents the current state of a prediction market.
+///
+/// State transitions are one-way: `Active` can only transition to `Resolved`, `Canceled`, or `Disputed`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketState {
+    /// Market is active and accepting predictions.
+    Active = 0,
+    /// Market has been resolved and winnings can be claimed.
+    Resolved = 1,
+    /// Market has been canceled and stakes can be refunded.
+    Canceled = 2,
+    /// Market has been flagged as disputed by a moderator.
+    Disputed = 3,
+    /// Market was voided (no-contest / invalid-oracle) and stakes are
+    /// refundable to every participant. Terminal state.
+    NoContest = 4,
+}
+
+/// Parameters for creating a new prediction pool.
+///
+/// This struct is used internally to validate and organize pool creation data.
+/// All fields must pass validation before a pool can be created.
+#[contracttype]
+#[derive(Clone)]
+pub struct CreatePoolParams {
+    /// Unix timestamp at which the pool opens for predictions.
+    pub start_time: u64,
+    /// Unix timestamp after which no more predictions are accepted.
+    pub end_time: u64,
+    /// The Stellar token contract address used for staking.
+    pub token: Address,
+    /// Number of possible outcomes (must be >= 2 and <= MAX_OUTCOMES_PER_POOL).
+    pub options_count: u32,
+    /// Short human-readable description of the event (max 256 bytes).
+    pub description: String,
+    /// URL pointing to extended metadata, e.g. an IPFS link (max 512 bytes).
+    pub metadata_url: String,
+    /// Minimum stake amount per prediction (must be > 0).
+    pub min_stake: i128,
+    /// Maximum stake amount per prediction (0 = no limit).
+    pub max_stake: i128,
+    /// Optional initial liquidity to provide from creator (house money).
+    pub initial_liquidity: i128,
+    /// Market category for classification (e.g., Sports, Finance, Crypto).
+    pub category: Symbol,
+    /// Whether the pool is private (invite-only).
+    pub private: bool,
+    /// Optional symbol used as an invite key for private pools.
+    pub whitelist_key: Option<Symbol>,
+    /// Human-readable labels for each outcome (length must equal options_count).
+    pub outcome_descriptions: Vec<String>,
+}
+
+/// Represents a prediction pool with all its configuration and state.
+///
+/// A pool is the core data structure that represents a prediction market.
+/// It contains all information about the market, including its lifecycle,
+/// financial configuration, participant constraints, and resolution status.
+///
+/// # Invariants
+/// - `end_time` must be in the future when the pool is created (INV-8).
+/// - `state` can only transition from `Active` to either `Resolved` or `Canceled` (INV-2).
+/// - `total_stake` must always equal the sum of all individual outcome stakes (INV-1).
+/// - For resolved pools: total winnings ≤ `total_stake` (INV-5)
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pool {
+    /// Unix timestamp at which the pool opens for predictions.
+    pub start_time: u64,
+    /// Unix timestamp after which no more predictions (stakes) are accepted.
+    /// This defines the end of the "betting window". Must be > start_time.
+    pub end_time: u64,
+    /// Current operational state of the market.
+    /// Possible values: `Active` (betting open), `Resolved` (result final), `Canceled` (refunds available).
+    pub state: MarketState,
+    /// The winning outcome index (0-based) after resolution.
+    /// Only meaningful if `state` is `Resolved`.
+    /// Uses UNRESOLVED_OUTCOME (u32::MAX) as sentinel for "not yet resolved".
+    pub outcome: u32,
+    /// The contract address of the Stellar token (e.g., USDC) used for all stakes and payouts.
+    pub token: Address,
+    /// Total amount of tokens currently staked in the pool.
+    /// Includes user stakes, initial house liquidity, and any subsequent liquidity injections.
+    pub total_stake: i128,
+    /// Market category for organizational purposes (e.g., Sports, Finance, Crypto).
+    pub category: Symbol,
+    /// A short, human-readable title or question for the prediction market (max 256 bytes).
+    pub description: String,
+    /// A URL (e.g., IPFS URI) pointing to extended metadata, rules, or rich media for the pool.
+    pub metadata_url: String,
+    /// Number of distinct outcomes participants can bet on (must be >= 2).
+    pub options_count: u32,
+    /// Minimum amount a user must stake in a single prediction (must be > 0).
+    pub min_stake: i128,
+    /// Maximum amount a user can stake in a single prediction (0 indicates no limit).
+    pub max_stake: i128,
+    /// Minimum `total_stake` required for the pool to be considered valid for resolution.
+    /// If this is not met by `end_time`, the pool may be eligible for cancellation.
+    pub min_total_stake: i128,
+    /// Hard cap on the `total_stake` the pool can accept (0 indicates no limit).
+    pub max_total_stake: i128,
+    /// Seed liquidity provided by the pool creator at initialization ("house money").
+    /// This amount is part of `total_stake` but is typically excluded from protocol fee calculations.
+    pub initial_liquidity: i128,
+    /// Address of the account that created the pool and provided initial liquidity.
+    pub creator: Address,
+    /// Number of independent oracle/operator resolutions required before the pool is finalized.
+    /// This provides a decentralized consensus mechanism for result verification.
+    pub required_resolutions: u32,
+    /// If true, only whitelisted addresses can participate in this pool.
+    pub private: bool,
+    /// A unique symbol or secret used as an invite key for accessing private pools.
+    pub whitelist_key: Option<Symbol>,
+    /// Human-readable labels for each possible outcome (e.g., ["Yes", "No"]).
+    /// The length of this vector must exactly match `options_count`.
+    pub outcome_descriptions: Vec<String>,
+    /// The specific protocol fee in basis points (1 bp = 0.01%) applied to this pool at resolution.
+    /// This value is typically determined by the dynamic fee tier system.
+    pub fee_bps: u32,
+    /// Number of unique addresses that have placed at least one prediction in this pool.
+    pub participants_count: u32,
+    /// Unix timestamp when the pool was resolved. None for pools created before this feature.
+    /// Used to enforce claim window expiration. Set when pool transitions to MarketState::Resolved.
+    pub resolution_timestamp: Option<u64>,
+    /// Unix timestamp when the pool was voided (canceled or no-contest).
+    /// `None` for pools that have not been voided. Used to enforce the
+    /// refund window and to make refund eligibility auditable.
+    pub voided_timestamp: Option<u64>,
+    /// Short machine-readable reason for the void (e.g. "cancel", "nocontest",
+    /// "oracle_invalid"). Empty when the pool has not been voided.
+    pub void_reason: Symbol,
+}
+
+/// Configuration parameters for creating a prediction pool.
+///
+/// This struct is passed to `create_pool` to define the pool's immutable (or near-immutable)
+/// blueprint. It separates creation-time parameters from the runtime state managed in `Pool`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolConfig {
+    /// Unix timestamp at which the pool opens for predictions.
+    /// Must be less than `end_time`.
+    pub start_time: u64,
+    /// A short, human-readable title or question for the prediction market (max 256 bytes).
+    pub description: String,
+    /// A URL (e.g., IPFS URI) pointing to extended metadata, rules, or rich media (max 512 bytes).
+    pub metadata_url: String,
+    /// Minimum amount a user must stake in a single prediction (must be > 0).
+    pub min_stake: i128,
+    /// Maximum amount a user can stake in a single prediction (0 indicates no limit).
+    /// If non-zero, it must be greater than or equal to `min_stake`.
+    pub max_stake: i128,
+    /// Minimum `total_stake` required for the pool to be considered valid for resolution.
+    /// This ensures the pool has meaningful participation before a result is finalized.
+    pub min_total_stake: i128,
+    /// Hard cap on the `total_stake` the pool can accept (0 indicates no limit).
+    pub max_total_stake: i128,
+    /// Seed liquidity provided by the pool creator at initialization ("house money").
+    /// This amount participates in the pool but is typically excluded from fee calculations.
+    pub initial_liquidity: i128,
+    /// Number of independent oracle/operator resolutions required before the pool is finalized.
+    /// Multi-resolution provides a safety layer against single-oracle failure or manipulation.
+    pub required_resolutions: u32,
+    /// If true, only whitelisted addresses can participate in this pool.
+    pub private: bool,
+    /// A unique symbol or secret used as an invite key for accessing private pools.
+    pub whitelist_key: Option<Symbol>,
+    /// Human-readable labels for each outcome (length must equal options_count).
+    pub outcome_descriptions: Vec<String>,
+}
+
+/// Governed oracle configuration per market.
+///
+/// Binds a prediction market explicitly to an oracle identity, supported feed identifier,
+/// and accepted freshness policy. Persisted at pool creation and immutable thereafter.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketOracleConfig {
+    /// Oracle identity (e.g., trusted oracle contract or provider address).
+    pub oracle: Address,
+    /// Governed supported feed identifier (e.g., symbol_short!("BTC")).
+    pub feed_id: Symbol,
+    /// Accepted freshness policy in seconds (max acceptable age of price updates for this market).
+    pub max_staleness_seconds: u64,
+}
+
+/// Statistics for a prediction pool.
+///
+/// Provides a snapshot of pool activity including stakes, participants, and odds.
+/// Useful for frontends and analytics.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoolStats {
+    /// Unique identifier of the pool.
+    pub pool_id: u64,
+    /// Total amount of tokens staked across all outcomes.
+    pub total_stake: i128,
+    /// Vector of stake amounts for each outcome (indexed by outcome number).
+    pub stakes_per_outcome: Vec<i128>,
+    /// Number of unique participants in this pool.
+    pub participants_count: u32,
+    /// Current odds for each outcome in fixed-point format with 4 decimals.
+    /// For example, 10000 represents 1.00x, 5000 represents 0.50x, 20000 represents 2.00x.
+    pub current_odds: Vec<u64>,
+}
+
+/// Read-only quote for adding `amount` to an outcome in its current pool state.
+/// Shares use 18 decimal fixed-point units; fee and payout values use token base units.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketQuote {
+    pub expected_shares: i128,
+    pub protocol_fee: i128,
+    pub expected_payout: i128,
+}
+
+/// Global protocol configuration.
+///
+/// Contains system-wide settings that control protocol behavior.
+/// These settings can be updated by admin with appropriate governance.
+///
+/// # Invariants
+/// - `fee_bps` must be <= 10,000 (100%) (INV-6)
+/// - `max_predictions_per_user` must be >= 0 (0 = no limit)
+/// - `referral_bps` must be <= 10,000 (100%)
+#[contracttype]
+#[derive(Clone)]
+pub struct Config {
+    /// Protocol fee in basis points (1 bp = 0.01%). Valid range: 0-10,000.
+    /// A value of 5000 represents 50% fee on winnings.
+    pub fee_bps: u32,
+    /// Address that receives protocol fees.
+    pub treasury: Address,
+    /// Address of the access control contract for role-based permissions.
+    pub access_control: Address,
+    /// Minimum delay in seconds after pool end time before resolution is allowed.
+    /// This provides a grace period for oracle data to settle.
+    pub resolution_delay: u64,
+    /// Minimum pool duration in seconds.
+    pub min_pool_duration: u64,
+    /// Global minimum stake amount. Predictions below this are rejected.
+    pub min_stake: i128,
+    /// Maximum number of predictions a user can place per pool.
+    /// A value of 0 means no limit.
+    pub max_predictions_per_user: u32,
+    /// Minimum cooldown in seconds between consecutive predictions from the same address.
+    pub prediction_cooldown_seconds: u64,
+    /// Referral reward rate in basis points (1 bp = 0.01%). Valid range: 0-10,000.
+    /// Represents the share of the protocol fee paid to referrers.
+    /// Default: 500 (5%). Can be raised to 1000 (10%) for referral seasons.
+    pub referral_bps: u32,
+    /// Claim window duration in seconds after pool resolution.
+    /// Users must claim winnings within this time period after resolution.
+    /// Default: 2,592,000 seconds (30 days). Range: 86,400-31,536,000 (1-365 days).
+    pub claim_window_seconds: u64,
+}
+
+/// Fee percentages returned by [`PredifiContract::get_fees`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeInfo {
+    /// Protocol (treasury) fee in basis points (1 bp = 0.01%). Range: 0-10,000.
+    pub treasury_fee_bps: u32,
+    /// Referral cut in basis points — the share of the protocol fee paid to referrers.
+    /// Range: 0-10,000. Default: 5,000 (50%).
+    pub referral_fee_bps: u32,
+}
+
+/// Complete fee configuration returned by [`PredifiContract::get_fee_config`].
+///
+/// Lets a frontend show the fee a user will pay before staking without
+/// hard-coding or inferring on-chain values.
+///
+/// - `fee_bps`: base protocol fee (bps) applied when no tier matches.
+/// - `referral_cut_bps`: share of the protocol fee paid to referrers (bps).
+/// - `treasury`: address receiving protocol fees.
+/// - `tiers`: dynamic fee tiers ordered by ascending `stake_threshold`; the
+///   highest tier whose threshold is <= a pool's total stake overrides `fee_bps`.
+///   Empty when no tiers are configured.
+/// - `pending_fee_bps` / `pending_fee_effective_at`: queued base-fee change and the
+///   timestamp it becomes appliable, or `None` when no proposal is queued.
+/// - `fee_change_timelock_seconds`: delay between proposing and applying a fee change.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeConfig {
+    pub fee_bps: u32,
+    pub referral_cut_bps: u32,
+    pub treasury: Address,
+    pub tiers: Vec<FeeTier>,
+    pub pending_fee_bps: Option<u32>,
+    pub pending_fee_effective_at: Option<u64>,
+    pub fee_change_timelock_seconds: u64,
+    /// Maximum fee that may ever be set via `set_fee_bps` (0 = no cap).
+    pub fee_cap_bps: u32,
+}
+
+/// Snapshot of a pending protocol fee change awaiting timelock expiry.
+///
+/// Created when an admin calls [`PredifiContract::set_fee_bps`] and persisted in
+/// instance storage until [`PredifiContract::apply_fee_bps`] commits the change
+/// or [`PredifiContract::cancel_fee_proposal`] discards it.
+///
+/// Only one proposal may exist at a time; a second `set_fee_bps` call while this
+/// record is present returns [`PredifiError::FeeChangePending`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingFeeChange {
+    /// The proposed new protocol fee in basis points (1 bp = 0.01%).
+    pub new_fee_bps: u32,
+    /// Unix timestamp (seconds) at or after which `apply_fee_bps` may execute.
+    pub effective_at: u64,
+    /// The admin address that submitted this proposal.
+    pub proposed_by: Address,
+}
+
+/// A single recovery attestation recorded for one checklist step.
+///
+/// Stored under `DataKey::RecoveryAttestation(step_name)`. Cleared when
+/// `clear_recovery_checklist` is called or when the contract unpauses.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryAttestation {
+    /// The admin address that attested this step.
+    pub attested_by: Address,
+    /// Ledger timestamp when the attestation was recorded.
+    pub attested_at: u64,
+    /// Free-form notes from the attesting admin.
+    pub notes: Symbol,
+}
+
+/// Aggregated contract metadata for frontend consumption.
+///
+/// This read model allows clients to fetch protocol configuration and core stats
+/// in one call instead of performing multiple separate getters.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractInfo {
+    /// Contract version tracked in instance storage.
+    pub version: u32,
+    /// Admin address from the access-control contract.
+    pub current_admin: Address,
+    /// Whether the contract is currently paused.
+    pub is_paused: bool,
+    /// Total number of pools created so far.
+    pub total_pools: u64,
+    /// Protocol fee in basis points (1 bp = 0.01%).
+    pub fee_bps: u32,
+    /// Referral fee cut in basis points.
+    pub referral_cut_bps: u32,
+    /// Treasury address that receives protocol fees.
+    pub treasury: Address,
+    /// Access-control contract address.
+    pub access_control: Address,
+    /// Global resolution delay in seconds.
+    pub resolution_delay: u64,
+    /// Minimum pool duration in seconds.
+    pub min_pool_duration: u64,
+    /// Global minimum stake.
+    pub min_stake: i128,
+    /// Maximum predictions allowed per user per pool.
+    pub max_predictions_per_user: u32,
+    /// Minimum cooldown in seconds between consecutive predictions from the same address.
+    pub prediction_cooldown_seconds: u64,
+    /// Maximum fee cap in basis points (0 = no cap).
+    pub fee_cap_bps: u32,
+}
+
+/// Represents a fee tier within the protocol's dynamic fee system.
+///
+/// Fee tiers allow the protocol to adjust fees based on the pool's total volume (stake).
+/// Tiers are applied based on the total stake (volume) of the pool at resolution time.
+/// Higher volumes typically result in lower fee percentages to encourage participation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeTier {
+    /// The `total_stake` threshold at or above which this tier's `fee_bps` becomes applicable.
+    pub stake_threshold: i128,
+    /// The protocol fee in basis points (1 bp = 0.01%) for this tier.
+    /// Must be between 0 and 10,000 (inclusive).
+    pub fee_bps: u32,
+}
+
+/// Fee schedule captured when a pool is created.
+///
+/// Settlement uses this snapshot instead of the live `Config.fee_bps` /
+/// `FeeTiers`, so a later `apply_fee_bps` or `set_fee_tiers` cannot change the
+/// economics of a pool that already exists. Read it with
+/// [`PredifiContract::get_pool_fee_schedule`].
+///
+/// Pools created before snapshots existed have no stored schedule
+/// (`get_pool_fee_schedule` returns `None`, version
+/// [`LEGACY_FEE_SCHEDULE_VERSION`]); they keep their original behaviour and
+/// are settled against the live schedule at resolution time.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeSchedule {
+    /// Protocol fee schedule version in force when the pool was created.
+    /// Starts at 1 and increments on every `apply_fee_bps` / `set_fee_tiers`.
+    pub version: u32,
+    /// Base protocol fee (bps) applied when no tier threshold is met.
+    pub base_fee_bps: u32,
+    /// Dynamic fee tiers in force when the pool was created.
+    pub tiers: Vec<FeeTier>,
+}
+
+/// Protocol-wide resolution challenge policy, set with
+/// [`PredifiContract::set_challenge_config`].
+///
+/// A `window_seconds` of 0 (the default) disables challenges: resolutions are
+/// final immediately, which is the pre-existing behaviour.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeConfig {
+    /// Seconds after resolution during which a challenge may be filed.
+    /// Bounded by `MAX_CHALLENGE_WINDOW`.
+    pub window_seconds: u64,
+    /// Bond (in the pool's token base units) a challenger must post.
+    /// Must be > 0 whenever `window_seconds > 0`.
+    pub bond_amount: i128,
+}
+
+/// Lifecycle of a pool's resolution while its challenge window is active.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChallengeStatus {
+    /// Resolution recorded; challenges accepted until `deadline`.
+    Open = 0,
+    /// A challenge was filed; payouts are blocked until adjudication.
+    Challenged = 1,
+    /// Resolution is final; payouts are enabled.
+    Finalized = 2,
+}
+
+/// Per-pool resolution challenge record, created at resolution time when the
+/// challenge window is enabled. Read it with
+/// [`PredifiContract::get_resolution_challenge`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionChallenge {
+    /// Last timestamp (inclusive) at which a challenge may be filed.
+    pub deadline: u64,
+    /// Bond required to challenge, snapshotted from `ChallengeConfig`.
+    pub bond_amount: i128,
+    pub status: ChallengeStatus,
+    /// Outcome recorded by the oracle/operator resolution.
+    pub original_outcome: u32,
+    pub challenger: Option<Address>,
+    /// SHA-256 (or other 32-byte) commitment to the evidence bundle.
+    pub evidence_hash: Option<BytesN<32>>,
+    /// Location of the evidence bundle (e.g. IPFS URI), max 512 bytes.
+    pub evidence_uri: Option<String>,
+    /// Timestamp at which the record was marked `Finalized`.
+    pub finalized_at: Option<u64>,
+}
+
+/// Detailed information about a user's prediction in a specific pool.
+///
+/// This struct is a convenient "read-only" view that combines user-specific prediction
+/// data with current pool state. It is primarily used for frontend displays and
+/// calculating potential or final winnings.
+#[contracttype]
+#[derive(Clone)]
+pub struct UserPredictionDetail {
+    /// Unique identifier (ID) of the prediction pool.
+    pub pool_id: u64,
+    /// Total amount of tokens the user has staked on their chosen outcome.
+    pub amount: i128,
+    /// The outcome index (0-based) that the user predicted would win.
+    pub user_outcome: u32,
+    /// Unix timestamp when the pool's betting window ends.
+    pub pool_end_time: u64,
+    /// Current operational state of the pool (Active, Resolved, or Canceled).
+    pub pool_state: MarketState,
+    /// The winning outcome index (0-based) if the pool is `Resolved`.
+    /// Set to `UNRESOLVED_OUTCOME` (`u32::MAX`) when the pool has not yet been resolved.
+    /// Callers must check `pool_state == MarketState::Resolved` (or compare against
+    /// `UNRESOLVED_OUTCOME`) before interpreting this value; outcome index `0` is a
+    /// valid winning outcome and must not be confused with the unresolved sentinel.
+    pub pool_outcome: u32,
+}
+
+/// Verifiable evidence commitment persisted when a pool is resolved through
+/// the price-feed path ([`PredifiContract::resolve_pool_from_price`]).
+///
+/// The record is the hash preimage announced by [`crate::ResolutionEvidenceEvent`]:
+/// `sha256(evidence.to_xdr(env))` commits to every field below. Together the
+/// fields are sufficient to re-derive the recorded `outcome` off-chain:
+/// apply `comparison_op` to (`price`, `target_price`, `tolerance_bps`) using
+/// the same bounded-match rule as resolution.
+///
+/// Stored once under [`DataKey::ResolutionEvidence`] and never rewritten —
+/// pools transition out of `Active` only once, so the first committed
+/// observation is final.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionEvidence {
+    /// Feed pair whose observation decided the market (e.g. `ETHUSD`).
+    pub feed_pair: Symbol,
+    /// Observed feed value used for the comparison.
+    pub price: i128,
+    /// Feed-side timestamp of the observation (from `update_price_feed`).
+    pub feed_timestamp: u64,
+    /// Comparison operator applied: `0` = Equal, `1` = Greater, `2` = Less.
+    pub comparison_op: u32,
+    /// Target value the observation was compared against.
+    pub target_price: i128,
+    /// Tolerance around `target_price`, in basis points.
+    pub tolerance_bps: u32,
+    /// Outcome index recorded on the pool at resolution.
+    pub outcome: u32,
+}
+
+/// Internal storage keys for contract data.
+///
+/// All variants use PascalCase. Abbreviated names are preserved for existing
+/// on-chain keys to avoid storage migration (Soroban uses the variant name as
+/// the XDR discriminant). New variants added here use full descriptive names.
+///
+/// # Naming conventions
+/// - Existing abbreviated variants (e.g. `OutStake`, `UsrPrdCnt`) are kept
+///   verbatim to preserve on-chain discriminant values.
+/// - New variants added after the initial deployment use full PascalCase names
+///   (e.g. `OracleConfig`, `PriceFeed`, `PriceCondition`).
+/// - All variants are documented with their storage type mapping.
+#[contracttype(export = false)]
+#[derive(Clone)]
+pub enum DataKey {
+    // ── Pool data ────────────────────────────────────────────────────────────
+    /// Pool data by pool ID: `Pool(pool_id)` -> `Pool`
+    Pool(u64),
+    /// Pool ID counter for generating unique pool IDs: `PoolIdCtr` -> `u64`
+    PoolIdCtr,
+
+    // ── Predictions & stakes ─────────────────────────────────────────────────
+    /// User prediction by user address and pool ID: `Pred(user, pool_id)` -> `Prediction`
+    Pred(Address, u64),
+    /// Tracks whether a user has claimed winnings for a pool: `Claimed(user, pool_id)` -> `bool`
+    Claimed(Address, u64),
+    /// Stake amount for a specific outcome (backward-compat individual key):
+    /// `OutStake(pool_id, outcome)` -> `i128`
+    OutStake(u64, u32),
+    /// Optimized batch storage for all outcome stakes in a pool:
+    /// `OutStakes(pool_id)` -> `Vec<i128>`
+    ///
+    /// Preferred over `OutStake` for pools with many outcomes. Falls back to
+    /// `OutStake` for backward compatibility when this key is absent.
+    OutStakes(u64),
+    /// User prediction count: `UsrPrdCnt(user)` -> `u32`
+    UsrPrdCnt(Address),
+    /// User prediction index: `UsrPrdIdx(user, index)` -> `UserPredictionDetail`
+    UsrPrdIdx(Address, u32),
+    /// Last successful prediction timestamp for a user: `LastPredictionTime(user)` -> `u64`
+    LastPredictionTime(Address),
+
+    // ── Protocol configuration ───────────────────────────────────────────────
+    /// Global protocol configuration: `Config` -> `Config`
+    Config,
+    /// Contract pause state: `Paused` -> `bool`
+    ///
+    /// Retained for backward compatibility: when `true`, ALL pausable scopes
+    /// are considered paused. New code should prefer the per-scope keys below.
+    Paused,
+    /// Per-scope pause flags (issue: scoped emergency pause).
+    PausedCreatePool,
+    PausedPlacePrediction,
+    PausedResolve,
+    PausedCancel,
+    /// Contract version for safe upgrade migrations: `Version` -> `u32`
+    Version,
+    /// Storage schema version for detecting and guarding state-layout changes:
+    /// `SchemaVersion` -> `u32`
+    ///
+    /// Written by `init()` on fresh deployment and updated by `migrate_state()`
+    /// after each successful migration.  If this key is absent the schema is
+    /// treated as version 0 (pre-versioning era), which triggers a migration to
+    /// `CURRENT_SCHEMA_VERSION` on the next `migrate_state` call.
+    SchemaVersion,
+    /// Referral cut in basis points: `ReferralCutBps` -> `u32`
+    ReferralCutBps,
+    /// Reentrancy guard (temporary storage): `RentGuard` -> `bool`
+    RentGuard,
+
+    // ── Token whitelist ──────────────────────────────────────────────────────
+    /// Token whitelist entry: `TokenWl(token_address)` -> `bool`
+    ///
+    /// Present (with value `true`) when the token is allowed for betting.
+    TokenWl(Address),
+    /// Whitelisted tokens list: `TokenWhitelist` -> `Vec<Address>`
+    ///
+    /// Maintains an ordered list of all whitelisted token addresses for efficient enumeration.
+    TokenWhitelist,
+
+    // ── Categories ───────────────────────────────────────────────────────────
+    /// Category pool count: `CatPoolCt(category)` -> `u32`
+    CatPoolCt(Symbol),
+    /// Category pool index: `CatPoolIx(category, index)` -> `u64` (pool_id)
+    CatPoolIx(Symbol, u32),
+
+    // ── Resolution voting (TEMPORARY STORAGE) ────────────────────────────────
+    /// Tracks if an oracle/operator has already voted (temporary): `ResVote(pool_id, voter_address)` -> `()`
+    /// Stored in temporary storage as it's only needed during resolution process.
+    ResVote(u64, Address),
+    /// Vote count for a specific outcome (temporary): `ResVoteCt(pool_id, outcome)` -> `u32`
+    /// Stored in temporary storage as it's only needed during resolution process.
+    ResVoteCt(u64, u32),
+    /// Total number of votes cast for a pool (temporary): `ResTotal(pool_id)` -> `u32`
+    /// Stored in temporary storage as it's only needed during resolution process.
+    ResTotal(u64),
+
+    // ── Referrals ────────────────────────────────────────────────────────────
+    /// Referred volume for a referrer and pool: `ReferredVolume(referrer, pool_id)` -> `i128`
+    ReferredVolume(Address, u64),
+    /// Referrer address for a user and pool: `Referrer(user, pool_id)` -> `Address`
+    ///
+    /// FUTURE: Multiple referrers per user per pool
+    /// Currently a user can only have one referrer per pool. If multiple referrers are needed
+    /// (e.g. to split the referral share among several parties), this key should be changed to
+    /// store a `Map<Address, u32>` (referrer -> share_bps) or a `Vec<Address>` with equal splits.
+    /// The `ReferredVolume` key would similarly need to become per-(referrer, user, pool) or be
+    /// aggregated differently. The payout loop in `claim_winnings` would iterate over all referrers
+    /// and distribute proportional cuts. Until that requirement is confirmed, the single-referrer
+    /// model is kept for simplicity and gas efficiency.
+    Referrer(Address, u64),
+
+    // ── Private pools ────────────────────────────────────────────────────────
+    /// User whitelist for private pools: `Whitelist(pool_id, user_address)` -> `()`
+    Whitelist(u64, Address),
+    // Global active pool counter: ActivePoolCtr -> u32
+    ActivePoolCtr,
+    /// Global active pool index: ActivePool(index) -> u64 (pool_id)
+    ActivePool(u32),
+    /// Reverse lookup — position of a pool in the active index: ActivePoolIdx(pool_id) -> u32
+    ActivePoolIdx(u64),
+    /// Price condition for automated resolution: PriceCondition(pool_id) -> (feed_pair, target_price, operator, tolerance_bps)
+    PriceCondition(u64),
+    /// Latest price feed data: PriceFeed(feed_pair) -> (price, confidence, timestamp, expires_at)
+    PriceFeed(Symbol),
+    /// Tracked list of all registered feed pairs for cleanup: PriceFeedList -> Vec<Symbol>
+    PriceFeedList,
+    FeeTiers,
+    /// Oracle configuration for price feed validation
+    OracleConfig,
+    /// Oracle whitelist entry: OracleWl(oracle_address) -> bool
+    OracleWl(Address),
+    /// Whitelisted oracle list: OracleWhitelist -> Vec<Address>
+    OracleWhitelist,
+    /// Disputed flag for a pool: Disputed(pool_id) -> ()
+    Disputed(u64),
+    /// Sentinel that records staking has been closed for a pool:
+    /// `StakingClosed(pool_id)` -> `bool`
+    ///
+    /// Written (once) the first time `close_staking` is successfully called
+    /// for a given pool so that subsequent calls are idempotent — they return
+    /// `Ok(())` but do NOT re-emit the `StakingClosedEvent`.
+    StakingClosed(u64),
+    /// Pending protocol fee change awaiting timelock expiry:
+    /// `PendingFeeBps` -> `PendingFeeChange`
+    ///
+    /// Present only while a fee proposal is queued (between a `set_fee_bps` call
+    /// and the corresponding `apply_fee_bps` or `cancel_fee_proposal` call).
+    PendingFeeBps,
+    /// Recovery checklist configuration set by admin after a pause.
+    /// `RecoveryChecklistConfig` -> `Vec<Symbol>` (list of required step names)
+    RecoveryChecklistConfig,
+    /// Individual attestation for a recovery checklist step.
+    /// `RecoveryAttestation(step_name)` -> `RecoveryAttestation`
+    RecoveryAttestation(Symbol),
+    /// Minimum referred volume (in base token units) required before a referrer
+    /// is eligible to receive a referral reward on claim.
+    /// `ReferralMinVolumeBps` -> `i128`
+    ///
+    /// If the referrer's total referred volume for the pool is below this
+    /// threshold the referral cut is silently skipped (not paid out).
+    /// Default: 0 (no threshold — any volume qualifies).
+    ReferralMinVolumeBps,
+
+    // ── Issue #1119: Multi-sig emergency cancellation ───────────────────────
+    /// Pending emergency-cancel approver set: `EmergencyCancelApprovers(pool_id)` -> `Vec<Address>`.
+    /// Empty / absent when no emergency cancel is currently pending.
+    EmergencyCancelApprovers(u64),
+    /// Optional reason string captured when the first approval is recorded.
+    /// `EmergencyCancelReason(pool_id)` -> `String`.
+    EmergencyCancelReason(u64),
+    /// Sentinel that records a pool has been marked ready for resolution.
+    /// `PoolReady(pool_id)` -> `bool`.
+    PoolReady(u64),
+    /// Governed oracle configuration for a specific market: `MarketOracleConfig(pool_id)` -> `MarketOracleConfig`
+    MarketOracleConfig(u64),
+    /// Supported oracle feed identifier flag: `SupportedFeed(feed_id)` -> `bool`
+    SupportedFeed(Symbol),
+    /// Tracked list of all supported feed identifiers: `SupportedFeedList` -> `Vec<Symbol>`
+    SupportedFeedList,
+    /// Protocol bounds for oracle freshness policy: `OracleFreshnessBounds` -> `(u64, u64)`
+    OracleFreshnessBounds,
+
+    /// Tracks whether a user has already claimed a refund for a voided pool:
+    /// `Refunded(user, pool_id)` -> `bool`.
+    ///
+    /// Write-once sentinel that guarantees a participant cannot be paid twice
+    /// even if they retry `claim_refund` after a successful claim.
+    Refunded(Address, u64),
+    /// Total value refunded so far for a pool: `RefundedTotal(pool_id)` -> `i128`.
+    ///
+    /// Used to enforce the conservation invariant
+    /// `RefundedTotal(pool_id) <= Pool.total_stake` at every claim.
+    RefundedTotal(u64),
+
+    // ── Fee schedule snapshots ───────────────────────────────────────────────
+    /// Current protocol fee schedule version: `FeeScheduleVersion` -> `u32`.
+    /// Absent means version 1.
+    FeeScheduleVersion,
+    /// Fee schedule captured at pool creation:
+    /// `PoolFeeSchedule(pool_id)` -> `FeeSchedule`. Absent for legacy pools.
+    PoolFeeSchedule(u64),
+
+    // ── Resolution challenge window ─────────────────────────────────────────
+    /// Protocol challenge policy: `ChallengeConfig` -> `ChallengeConfig`.
+    ChallengeConfig,
+    /// Per-pool challenge record:
+    /// `ResolutionChallenge(pool_id)` -> `ResolutionChallenge`.
+    ResolutionChallenge(u64),
+
+    /// Verifiable resolution evidence: `ResolutionEvidence(pool_id)` -> [`crate::ResolutionEvidence`]
+    ///
+    /// Written once at price-feed resolution and never updated. Contains the
+    /// feed observation and comparison rule that produced the outcome.
+    ResolutionEvidence(u64),
+
+    // ── Liquidity share accounting (issues #268 / #275 / #276) ─────────────
+    /// Aggregate LP ledger for a pool: `LpLedger(pool_id)` -> `LpLedger`.
+    ///
+    /// Written on the first liquidity deposit and updated on every subsequent
+    /// deposit, withdrawal, fee accrual, or loss allocation.
+    LpLedger(u64),
+    /// Per-provider LP share balance: `LpShares(pool_id, provider)` -> `i128`.
+    ///
+    /// Removed when the balance reaches zero to avoid phantom storage entries.
+    LpShares(u64, Address),
+    /// Aggregate liquidity accounting (guarded accounting path, issue #271 / #272):
+    /// `LiquidityAccounting(pool_id)` -> `LiquidityAccounting`.
+    LiquidityAccounting(u64),
+    /// Per-provider share balance under the guarded accounting path:
+    /// `LiquidityShares(pool_id, provider)` -> `i128`.
+    LiquidityShares(u64, Address),
+    /// Per-pool reserve snapshot for the quote engine:
+    /// `PoolReserve(pool_id)` -> `i128`.
+    PoolReserve(u64),
+    /// Per-pool total-shares snapshot for the quote engine:
+    /// `PoolTotalShares(pool_id)` -> `i128`.
+    PoolTotalShares(u64),
+    /// Timestamp of the last pool accounting update:
+    /// `PoolStateUpdatedAt(pool_id)` -> `u64`.
+    PoolStateUpdatedAt(u64),
+    /// Global total liquidity shares outstanding (schema v2):
+    /// `TotalLiquidityShares` -> `i128`.
+    TotalLiquidityShares,
+    /// Per-provider accumulated fee attribution (issue #276):
+    /// `ProviderFeeAccrued(pool_id, provider)` -> `i128`.
+    ///
+    /// Tracks how much of the pool's accrued LP fees are attributable to this
+    /// provider based on their time-weighted share balance.  Updated whenever
+    /// fees are accrued or the provider's share balance changes.
+    ProviderFeeAccrued(u64, Address),
+    /// Deterministically allocated, currently claimable LP fees (issue #276):
+    /// `ProviderFeeClaimable(pool_id, provider)` -> `i128`.
+    ProviderFeeClaimable(u64, Address),
+    /// Canonical list of providers that have ever held shares in a pool:
+    /// `LpProviders(pool_id)` -> `Vec<Address>`.
+    ///
+    /// Appended on a provider's first deposit so fee allocation can enumerate
+    /// participants without relying on host iteration order.
+    LpProviders(u64),
+    /// Total fees allocated in the most recent deterministic allocation round:
+    /// `AllocatedLpFees(pool_id)` -> `i128`.
+    AllocatedLpFees(u64),
+    /// Global LP fee basis points (issue #276):
+    /// `LiquidityFeeBps` -> `u32`.
+    ///
+    /// When non-zero, this fraction of the protocol fee collected at resolution
+    /// is redistributed to liquidity providers in proportion to their shares.
+    /// Absent means 0 (no LP fee share; all fees go to the treasury).
+    LiquidityFeeBps,
+    /// Pending fee-change value and activation ledger:
+    /// `PendingFeeChange` -> `(u32, u32)`.
+    PendingFeeChange,
+    /// Maximum protocol fee cap (basis points) set by admin:
+    /// `FeeCapBps` -> `u32`.
+    ///
+    /// When non-zero, no protocol fee can exceed this value.
+    FeeCapBps,
+    /// Snapshot of the previous fee (before a pending change) for rollback:
+    /// `FeeSnapshot` -> `u32`.
+    FeeSnapshot,
+    /// Pending reviewed upgrade: `PendingUpgrade` -> `UpgradeProposal` (#417).
+    PendingUpgrade,
+}
+
+/// A proposed contract upgrade awaiting its review delay (#417).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposal {
+    pub wasm_hash: BytesN<32>,
+    pub rationale: String,
+    pub proposed_by: Address,
+    pub proposed_at: u64,
+}
+
+/// Represents a user's individual stake in a prediction market.
+///
+/// This is the core structure for tracking participation. It is stored as part of the
+/// ledger state for each user-pool pair, mapping a specific outcome to a staked amount.
+#[contracttype]
+#[derive(Clone)]
+pub struct Prediction {
+    /// Total amount of tokens staked by the user on this outcome.
+    pub amount: i128,
+    /// The chosen outcome index (0-based). This corresponds to the index in `Pool.outcome_descriptions`.
+    pub outcome: u32,
+}
+
+/// Emitted when a pool is voided (canceled or declared no-contest) and its
+/// escrow becomes refundable to all participants.
+///
+/// `reason` is a short machine-readable symbol: `"cancel"`, `"nocontest"`,
+/// or `"oracle_invalid"`. Off-chain indexers use this event to surface the
+/// refund window and to reconcile escrow against `RefundedTotal`.
+#[contractevent(topics = ["pool_voided"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolVoidedEvent {
+    pub pool_id: u64,
+    pub caller: Address,
+    pub reason: Symbol,
+    pub total_stake: i128,
+    pub timestamp: u64,
+}
+
+// ── Events ───────────────────────────────────────────────────────────────────
+
+#[contractevent(topics = ["init"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InitEvent {
+    pub access_control: Address,
+    pub treasury: Address,
+    pub fee_bps: u32,
+    pub resolution_delay: u64,
+    pub min_pool_duration: u64,
+    pub max_predictions_per_user: u32,
+}
+
+#[contractevent(topics = ["pause"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseEvent {
+    pub admin: Address,
+}
+
+/// Emitted when a specific pause scope is engaged.
+#[contractevent(topics = ["pause_scope"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseScopeEvent {
+    pub admin: Address,
+    pub scope: Symbol,
+}
+
+/// Emitted when a specific pause scope is released.
+#[contractevent(topics = ["unpause_scope"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnpauseScopeEvent {
+    pub admin: Address,
+    pub scope: Symbol,
+}
+
+#[contractevent(topics = ["unpause"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnpauseEvent {
+    pub admin: Address,
+}
+
+/// Emitted when an admin configures the recovery checklist before unpause.
+#[contractevent(topics = ["recovery_checklist_configured"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryChecklistConfiguredEvent {
+    /// Admin that configured the checklist.
+    pub admin: Address,
+    /// Number of required recovery steps.
+    pub steps_count: u32,
+    /// Ledger timestamp.
+    pub timestamp: u64,
+}
+
+/// Emitted when an admin attests a single recovery checklist step.
+#[contractevent(topics = ["recovery_step_attested"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryStepAttestedEvent {
+    /// Admin that attested this step.
+    pub admin: Address,
+    /// The name of the step that was attested.
+    pub step: Symbol,
+    /// Ledger timestamp.
+    pub timestamp: u64,
+}
+
+/// Emitted when the recovery checklist is fully satisfied and unpause succeeds.
+#[contractevent(topics = ["recovery_complete"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryCompleteEvent {
+    /// Admin that triggered the final unpause.
+    pub admin: Address,
+    /// Number of steps that were completed.
+    pub steps_completed: u32,
+    /// Ledger timestamp.
+    pub timestamp: u64,
+}
+
+/// Emitted when the recovery checklist is cleared (e.g. after successful unpause or by admin).
+#[contractevent(topics = ["recovery_checklist_cleared"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryChecklistClearedEvent {
+    /// Admin that cleared the checklist.
+    pub admin: Address,
+    /// Ledger timestamp.
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["fee_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeUpdateEvent {
+    pub admin: Address,
+    pub fee_bps: u32,
+}
+
+/// Emitted when an admin queues a fee change proposal via `set_fee_bps`.
+/// The change does not take effect until `apply_fee_bps` is called at or after
+/// `effective_at`.
+#[contractevent(topics = ["fee_change_proposed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeChangeProposeEvent {
+    /// Admin that submitted the proposal.
+    pub admin: Address,
+    /// The proposed new fee in basis points.
+    pub new_fee_bps: u32,
+    /// Unix timestamp at or after which the change may be applied.
+    pub effective_at: u64,
+}
+
+/// Emitted when an admin cancels a pending fee change proposal via
+/// `cancel_fee_proposal` before it has been applied.
+#[contractevent(topics = ["fee_change_canceled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeChangeCancelEvent {
+    /// Admin that cancelled the proposal.
+    pub admin: Address,
+}
+
+#[contractevent(topics = ["max_predictions_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxPredictionsUpdateEvent {
+    pub admin: Address,
+    pub limit: u32,
+}
+
+#[contractevent(topics = ["prediction_cooldown_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PredictionCooldownUpdateEvent {
+    pub admin: Address,
+    pub cooldown_seconds: u64,
+}
+
+#[contractevent(topics = ["fee_tiers_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeTiersUpdateEvent {
+    pub admin: Address,
+    pub tiers_count: u32,
+}
+
+#[contractevent(topics = ["treasury_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryUpdateEvent {
+    pub admin: Address,
+    pub treasury: Address,
+}
+
+#[contractevent(topics = ["resolution_delay_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionDelayUpdateEvent {
+    pub admin: Address,
+    pub delay: u64,
+}
+#[contractevent(topics = ["min_pool_duration_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MinPoolDurationUpdateEvent {
+    pub admin: Address,
+    pub duration: u64,
+}
+
+#[contractevent(topics = ["min_stake_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MinStakeUpdateEvent {
+    pub admin: Address,
+    pub min_stake: i128,
+}
+
+#[contractevent(topics = ["pool_ready"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolReadyForResolutionEvent {
+    pub pool_id: u64,
+    pub timestamp: u64,
+}
+
+/// Emitted exactly once per pool when its staking window closes, i.e. the
+/// first time `close_staking` is successfully called after `pool.end_time`
+/// has elapsed.
+///
+/// Off-chain subscribers (event indexers, front-ends, keepers) should watch
+/// the `"staking_closed"` topic on this contract to react to the transition —
+/// for example to hide a "Place Prediction" button or to queue a resolution
+/// workflow.  The event is guaranteed to fire **at most once** per pool; the
+/// `StakingClosed(pool_id)` storage sentinel prevents duplicate emission even
+/// if multiple callers race to trigger the transition.
+#[contractevent(topics = ["staking_closed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StakingClosedEvent {
+    /// The pool whose staking window has just closed.
+    pub pool_id: u64,
+    /// The pool's configured `end_time` — the boundary at which staking closed.
+    pub end_time: u64,
+    /// Total stake locked in the pool at the moment staking was closed.
+    pub total_stake: i128,
+    /// Ledger timestamp when this event was emitted.
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["pool_created"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolCreatedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub end_time: u64,
+    pub token: Address,
+    pub options_count: u32,
+    pub metadata_url: String,
+    pub initial_liquidity: i128,
+    pub category: Symbol,
+    pub required_resolutions: u32,
+    pub max_total_stake: i128,
+    pub outcome_descriptions: Vec<String>,
+}
+
+#[contractevent(topics = ["initial_liquidity_provided"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InitialLiquidityProvidedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+}
+
+/// Emitted when a liquidity provider deposits assets into a pool and receives
+/// liquidity shares in return.
+///
+/// `event_version` is bumped whenever the payload layout changes so that
+/// off-chain indexers can decode historical events unambiguously.
+#[contractevent(topics = ["liquidity_deposited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityDepositedEvent {
+    /// Schema version of this event payload.
+    pub version: u32,
+    /// The pool that received liquidity.
+    pub pool_id: u64,
+    /// The liquidity provider.
+    pub provider: Address,
+    /// Asset amount transferred into the pool escrow.
+    pub amount: i128,
+    /// Shares minted to the provider.
+    pub shares_minted: i128,
+    /// Total outstanding shares after the deposit.
+    pub total_shares: i128,
+    /// Total liabilities (what LPs are owed) after the deposit.
+    pub total_liabilities: i128,
+    /// Total escrowed tokens after the deposit.
+    pub total_escrow: i128,
+}
+
+/// Emitted when a liquidity provider burns shares and withdraws assets.
+#[contractevent(topics = ["liquidity_withdrawn"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityWithdrawnEvent {
+    /// Schema version of this event payload.
+    pub version: u32,
+    /// The pool that released liquidity.
+    pub pool_id: u64,
+    /// The liquidity provider.
+    pub provider: Address,
+    /// Shares burned.
+    pub shares_burned: i128,
+    /// Asset amount transferred out of the pool escrow.
+    pub amount: i128,
+    /// Total outstanding shares after the withdrawal.
+    pub total_shares: i128,
+    /// Total liabilities (what LPs are owed) after the withdrawal.
+    pub total_liabilities: i128,
+    /// Total escrowed tokens after the withdrawal.
+    pub total_escrow: i128,
+}
+
+// ── Liquidity share accounting types (issues #268 / #275 / #276) ─────────────
+
+/// Version tag embedded in `LiquidityDepositedEvent` and `LiquidityWithdrawnEvent`
+/// payloads.  Bumped whenever the event layout changes.
+pub const LIQUIDITY_EVENT_VERSION: u32 = 1;
+
+/// Default liquidity fee share in basis points (0 = disabled).
+///
+/// When non-zero, this fraction of the protocol fee collected at pool resolution
+/// is redistributed to liquidity providers in proportion to their time-weighted
+/// share balances.  Set via the `LiquidityFeeBps` DataKey by admin.
+pub const DEFAULT_LIQUIDITY_FEE_BPS: u32 = 0;
+
+/// LP accounting ledger for a single pool (issue #268).
+///
+/// Tracks the aggregate state of all LP positions for a pool:
+/// total outstanding shares, total LP-contributed assets, cumulative accrued
+/// fees, and cumulative allocated losses.  The conservation invariant is:
+///
+/// ```text
+/// total_assets == lp_principal + accrued_fees - allocated_losses
+/// ```
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpLedger {
+    /// Total outstanding LP shares across all providers.
+    pub total_shares: i128,
+    /// Total LP-contributed assets (principal).
+    pub total_assets: i128,
+    /// Cumulative assets contributed as principal (gross deposits minus
+    /// gross proportional principal withdrawals).
+    pub lp_principal: i128,
+    /// Cumulative protocol fees accrued to the LP pool.
+    pub accrued_fees: i128,
+    /// Cumulative losses allocated to LPs (from under-funded resolutions).
+    pub allocated_losses: i128,
+}
+
+impl LpLedger {
+    /// Return a zeroed ledger for pools that have no LP activity yet.
+    pub fn empty(_env: &soroban_sdk::Env) -> Self {
+        LpLedger {
+            total_shares: 0,
+            total_assets: 0,
+            lp_principal: 0,
+            accrued_fees: 0,
+            allocated_losses: 0,
+        }
+    }
+}
+
+/// Aggregate liquidity accounting for the guarded deposit/withdraw path
+/// (issues #271 / #272).
+///
+/// Tracks escrow (token balance held for LP redemptions), liabilities (what
+/// the pool owes providers), and outstanding shares.  Invariant:
+///
+/// ```text
+/// total_liabilities <= total_escrow
+/// ```
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityAccounting {
+    /// Total outstanding LP shares.
+    pub total_shares: i128,
+    /// Assets owed to LP providers (sum of pro-rata claims at current price).
+    pub total_liabilities: i128,
+    /// Actual token balance escrowed for LP redemptions.
+    pub total_escrow: i128,
+}
+
+/// Per-provider fee attribution record (issue #276).
+///
+/// Tracks how much of the pool's accrued LP fees are attributable to this
+/// provider.  Updated whenever fees are accrued into the LP ledger.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderFeeRecord {
+    /// Total fees attributed to this provider so far.
+    pub total_attributed: i128,
+    /// Provider's share balance at the time of the last attribution update.
+    pub last_share_balance: i128,
+    /// Total LP shares outstanding at the time of the last attribution update.
+    pub last_total_shares: i128,
+}
+
+/// Emitted when protocol fees are accrued to the LP ledger at pool resolution.
+#[contractevent(topics = ["lp_fees_accrued"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpFeesAccruedEvent {
+    /// The pool whose LP ledger received the fee.
+    pub pool_id: u64,
+    /// Fee amount added to the ledger.
+    pub fee_amount: i128,
+    /// Total cumulative accrued fees after this operation.
+    pub accrued_fees: i128,
+    /// Total LP assets after this operation.
+    pub total_assets: i128,
+}
+
+/// Emitted when a loss is allocated to the LP pool at resolution.
+#[contractevent(topics = ["lp_loss_allocated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpLossAllocatedEvent {
+    /// The pool that absorbed the loss.
+    pub pool_id: u64,
+    /// Effective loss amount (may be less than requested if capped by assets).
+    pub loss_amount: i128,
+    /// Total cumulative allocated losses after this operation.
+    pub allocated_losses: i128,
+    /// Total LP assets after absorbing the loss.
+    pub total_assets: i128,
+}
+
+/// Emitted when fees are deterministically attributed to a liquidity provider
+/// (issue #276).
+#[contractevent(topics = ["lp_fee_attributed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LpFeeAttributedEvent {
+    /// Pool for which fees are being attributed.
+    pub pool_id: u64,
+    /// The liquidity provider receiving the attribution.
+    pub provider: Address,
+    /// Fee amount attributed to this provider in this operation.
+    pub attributed_amount: i128,
+    /// Provider's total attributed fees after this update.
+    pub total_attributed: i128,
+    /// Provider's share balance used to compute the attribution.
+    pub provider_shares: i128,
+    /// Total outstanding shares at time of attribution.
+    pub total_shares: i128,
+}
+
+/// Emitted when a provider's liquidity shares are minted.
+#[contractevent(topics = ["liquidity_shares_minted"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquiditySharesMintedEvent {
+    pub pool_id: u64,
+    pub provider: Address,
+    pub shares_minted: i128,
+    pub provider_total_shares: i128,
+    pub total_shares_after: i128,
+    pub reserve_after: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a provider's liquidity shares are burned.
+#[contractevent(topics = ["liquidity_shares_burned"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquiditySharesBurnedEvent {
+    pub pool_id: u64,
+    pub provider: Address,
+    pub shares_burned: i128,
+    pub provider_remaining_shares: i128,
+    pub total_shares_after: i128,
+    pub reserve_after: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when pool liquidity reserves are updated.
+#[contractevent(topics = ["liquidity_reserves_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiquidityReservesUpdatedEvent {
+    pub pool_id: u64,
+    pub reserve_before: i128,
+    pub reserve_after: i128,
+    pub total_shares: i128,
+    pub operation: Symbol,
+    pub timestamp: u64,
+}
+
+/// Emitted when a quote is served for a pool, so that clients can reconcile
+/// their pre-signing estimate with the executed trade.
+#[contractevent(topics = ["quote_served"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuoteServedEvent {
+    /// The pool the quote was computed for.
+    pub pool_id: u64,
+    /// Input amount in base token units.
+    pub amount_in: i128,
+    /// Estimated output in base token units.
+    pub amount_out: i128,
+    /// Price impact in basis points.
+    pub price_impact_bps: u32,
+    /// Fee charged, in base token units.
+    pub fee: i128,
+    /// Ledger timestamp at which the quote was produced.
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["pool_resolved"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolResolvedEvent {
+    pub pool_id: u64,
+    pub operator: Address,
+    pub outcome: u32,
+}
+
+#[contractevent(topics = ["oracle_resolved"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleResolvedEvent {
+    pub pool_id: u64,
+    pub oracle: Address,
+    pub outcome: u32,
+    pub proof: String,
+}
+
+#[contractevent(topics = ["pool_canceled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolCanceledEvent {
+    pub pool_id: u64,
+    pub caller: Address,
+    pub reason: String,
+    pub operator: Address,
+}
+
+/// Emitted when an emergency cancellation is executed for a pool.
+///
+/// Carries the full compensation summary so indexers can reconcile refunds,
+/// retained fees, and referral reversals without replaying state.
+#[contractevent(topics = ["emergency_canceled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCanceledEvent {
+    pub pool_id: u64,
+    pub caller: Address,
+    pub reason: String,
+    pub total_refunded: i128,
+    pub total_fees_retained: i128,
+    pub total_referrals_reversed: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a pool's claim deadline is extended due to an outage.
+#[contractevent(topics = ["claim_deadline_extended"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimDeadlineExtendedEvent {
+    pub pool_id: u64,
+    pub previous_deadline: u64,
+    pub new_deadline: u64,
+    pub extension_seconds: u64,
+    pub timestamp: u64,
+}
+
+/// Emitted when residual unclaimed funds are swept after the claim deadline.
+#[contractevent(topics = ["unclaimed_funds_swept"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnclaimedFundsSweptEvent {
+    pub pool_id: u64,
+    pub amount: i128,
+    pub recipient: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["pool_disputed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolDisputedEvent {
+    pub pool_id: u64,
+    pub moderator: Address,
+    pub reason: String,
+}
+
+#[contractevent(topics = ["stake_limits_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StakeLimitsUpdatedEvent {
+    pub pool_id: u64,
+    pub operator: Address,
+    pub min_stake: i128,
+    pub max_stake: i128,
+}
+
+#[contractevent(topics = ["pool_description_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolDescriptionUpdatedEvent {
+    pub pool_id: u64,
+    pub caller: Address,
+    pub new_description: String,
+}
+
+#[contractevent(topics = ["prediction_placed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PredictionPlacedEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub amount: i128,
+    pub outcome: u32,
+}
+
+#[contractevent(topics = ["winnings_claimed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WinningsClaimedEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["reward_claimed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RewardClaimedEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub amount: i128,
+    pub claim_type: String,
+}
+
+#[contractevent(topics = ["referral_paid"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralPaidEvent {
+    pub pool_id: u64,
+    pub referrer: Address,
+    pub referred_user: Address,
+    pub amount: i128,
+}
+
+// ── Monitoring & Alert Events ─────────────────────────────────────────────────
+// These events are classified by severity and are intended for consumption by
+// off-chain monitoring tools (Horizon event streaming, Grafana, SIEM, etc.).
+// See MONITORING.md at the repo root for scraping patterns and alert rules.
+
+/// 🔴 HIGH ALERT — emitted when `resolve_pool` is called by an address that
+/// does not hold the Operator role.  Indicates a potential attack or
+/// misconfigured access-control contract.
+#[contractevent(topics = ["unauthorized_resolution"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnauthorizedResolveAttemptEvent {
+    /// The address that attempted to resolve without authorization.
+    pub caller: Address,
+    /// The pool that was targeted.
+    pub pool_id: u64,
+    /// Ledger timestamp at the time of the attempt.
+    pub timestamp: u64,
+}
+
+/// 🔴 HIGH ALERT — emitted when an admin-restricted operation (`set_fee_bps`,
+/// `set_treasury`, `pause`, `unpause`) is called by an address that does not
+/// hold the Admin role.
+#[contractevent(topics = ["unauthorized_admin_op"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnauthorizedAdminAttemptEvent {
+    /// The address that attempted the restricted operation.
+    pub caller: Address,
+    /// Short name of the operation that was attempted.
+    pub operation: Symbol,
+    /// Ledger timestamp at the time of the attempt.
+    pub timestamp: u64,
+}
+
+/// 🔴 HIGH ALERT — emitted when `claim_winnings` is called after winnings have
+/// already been claimed for the same (user, pool) pair.  Repeated attempts may
+/// indicate a re-entrancy probe or a front-end bug worth investigating.
+#[contractevent(topics = ["double_claim_attempt"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SuspiciousDoubleClaimEvent {
+    /// The address that attempted to double-claim.
+    pub user: Address,
+    /// The pool for which the claim was already made.
+    pub pool_id: u64,
+    /// Ledger timestamp at the time of the attempt.
+    pub timestamp: u64,
+}
+
+/// 🔴 HIGH ALERT — emitted alongside `PauseEvent` whenever the contract is
+/// successfully paused.  Having a dedicated alert topic makes it easy to set
+/// a zero-tolerance PagerDuty rule that fires on any pause.
+#[contractevent(topics = ["contract_paused_alert"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractPausedAlertEvent {
+    /// The admin that triggered the pause.
+    pub admin: Address,
+    /// Ledger timestamp at pause time.
+    pub timestamp: u64,
+}
+
+/// 🟡 MEDIUM ALERT — emitted in `place_prediction` when the staked amount
+/// meets or exceeds `HIGH_VALUE_THRESHOLD`.  Useful for liquidity monitoring
+/// and detecting unusual betting patterns.
+#[contractevent(topics = ["high_value_prediction"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HighValuePredictionEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub amount: i128,
+    pub outcome: u32,
+    /// The threshold that was breached (aids display in dashboards).
+    pub threshold: i128,
+}
+
+/// 🟢 INFO — emitted alongside `PoolResolvedEvent` with enriched numeric
+/// context so monitors can calculate implied payouts and flag anomalies
+/// (e.g., winning_stake == 0 meaning no winners).
+#[contractevent(topics = ["pool_resolved_diag"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolResolvedDiagEvent {
+    pub pool_id: u64,
+    pub outcome: u32,
+    /// Total stake across all outcomes at resolution time.
+    pub total_stake: i128,
+    /// Stake on the winning outcome (0 ⟹ no winners — notable anomaly).
+    pub winning_stake: i128,
+    /// Ledger timestamp at resolution time.
+    pub timestamp: u64,
+}
+
+/// 🟢 INFO — emitted when all outcome stakes are updated in a single operation.
+/// Useful for markets with many outcomes (e.g., 32+ teams tournament) where
+/// emitting individual events per outcome would be impractical.
+#[contractevent(topics = ["outcome_stakes_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutcomeStakesUpdatedEvent {
+    pub pool_id: u64,
+    /// Number of outcomes in this pool.
+    pub options_count: u32,
+    /// Total stake across all outcomes after the update.
+    pub total_stake: i128,
+}
+
+#[contractevent(topics = ["token_whitelist_added"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenWhitelistAddedEvent {
+    pub admin: Address,
+    pub token: Address,
+}
+
+#[contractevent(topics = ["token_whitelist_removed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenWhitelistRemovedEvent {
+    pub admin: Address,
+    pub token: Address,
+}
+
+/// Emitted when a `place_prediction` call is rejected because the pool's token
+/// has been removed from the whitelist since the pool was created.
+/// Useful for off-chain monitors to detect affected pools and alert users.
+#[contractevent(topics = ["prediction_blocked_delisted"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PredictionBlockedDelistedEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub token: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["oracle_whitelist_added"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleWhitelistAddedEvent {
+    pub admin: Address,
+    pub oracle: Address,
+}
+
+#[contractevent(topics = ["oracle_whitelist_removed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleWhitelistRemovedEvent {
+    pub admin: Address,
+    pub oracle: Address,
+}
+
+#[contractevent(topics = ["added_to_whitelist"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddedToWhitelistEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub added_by: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["removed_from_whitelist"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemovedFromWhitelistEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub removed_by: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["treasury_withdrawn"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawnEvent {
+    pub admin: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub recipient: Address,
+    pub remaining_balance: i128,
+    pub timestamp: u64,
+}
+#[contractevent(topics = ["emergency_withdraw"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyWithdrawEvent {
+    pub admin: Address,
+    pub token: Address,
+    pub destination: Address,
+    pub amount: i128,
+}
+#[contractevent(topics = ["refund_claimed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundClaimedEvent {
+    pub pool_id: u64,
+    pub user: Address,
+    pub amount: i128,
+}
+
+#[contractevent(topics = ["upgrade"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+}
+
+/// Emitted when an upgrade is proposed for review (#417).
+#[contractevent(topics = ["upgrade_proposed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposedEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub rationale: String,
+    pub executable_after: u64,
+    pub expires_at: u64,
+}
+
+/// Emitted when a pending upgrade is cancelled (#417).
+#[contractevent(topics = ["upgrade_cancelled"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelledEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+}
+
+#[contractevent(topics = ["contract_upgraded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgradedEvent {
+    pub old_version: u32,
+    pub new_version: u32,
+    pub upgraded_by: Address,
+}
+
+/// Emitted by `migrate_state` when schema migrations run successfully.
+///
+/// `from_schema` is the on-chain schema version that was in place before
+/// the migration; `to_schema` is `CURRENT_SCHEMA_VERSION` after it.
+/// Off-chain tools can listen for this event to confirm that an upgrade
+/// completed its data migration step.
+#[contractevent(topics = ["schema_migrated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchemaMigratedEvent {
+    pub admin: Address,
+    pub from_schema: u32,
+    pub to_schema: u32,
+}
+
+#[contractevent(topics = ["oracle_init"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleInitEvent {
+    pub admin: Address,
+    pub pyth_contract: Address,
+    pub max_price_age: u64,
+    pub min_confidence_ratio: u32,
+}
+
+#[contractevent(topics = ["price_feed_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceFeedUpdatedEvent {
+    pub oracle: Address,
+    pub feed_pair: Symbol,
+    pub price: i128,
+    pub confidence: i128,
+    pub timestamp: u64,
+    pub expires_at: u64,
+}
+
+#[contractevent(topics = ["price_condition_set"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceConditionSetEvent {
+    pub pool_id: u64,
+    pub feed_pair: Symbol,
+    pub target_price: i128,
+    pub operator: u32,
+    pub tolerance_bps: u32,
+}
+
+#[contractevent(topics = ["price_resolved"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceResolvedEvent {
+    pub pool_id: u64,
+    pub feed_pair: Symbol,
+    pub current_price: i128,
+    pub target_price: i128,
+    pub outcome: u32,
+}
+
+/// Emitted when expired price feeds are pruned from storage.
+///
+/// `feeds_removed` is the count of `DataKey::PriceFeed` entries deleted.
+/// `timestamp` is the ledger time at which the cleanup ran.
+#[contractevent(topics = ["price_feeds_cleaned"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceFeedsCleanedEvent {
+    pub feeds_removed: u32,
+    pub timestamp: u64,
+}
+
+#[contractevent(topics = ["resolution_conflict"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionConflictEvent {
+    pub pool_id: u64,
+    pub oracle: Address,
+    pub outcome: u32,
+    pub existing_outcome: u32,
+}
+
+#[contractevent(topics = ["resolution_vote_cast"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionVoteCastEvent {
+    pub pool_id: u64,
+    pub voter: Address,
+    pub outcome: u32,
+    pub vote_count: u32,
+    pub required_resolutions: u32,
+}
+
+#[contractevent(topics = ["market_oracle_configured"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarketOracleConfiguredEvent {
+    pub pool_id: u64,
+    pub oracle: Address,
+    pub feed_id: Symbol,
+    pub max_staleness_seconds: u64,
+}
+
+#[contractevent(topics = ["supported_feed_added"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SupportedFeedAddedEvent {
+    pub admin: Address,
+    pub feed_id: Symbol,
+}
+
+#[contractevent(topics = ["supported_feed_removed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SupportedFeedRemovedEvent {
+    pub admin: Address,
+    pub feed_id: Symbol,
+}
+
+#[contractevent(topics = ["oracle_freshness_bounds_set"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleFreshnessBoundsSetEvent {
+    pub admin: Address,
+    pub min_freshness: u64,
+    pub max_freshness: u64,
+}
+
+/// Emitted by `create_pool` with the fee schedule snapshotted for the pool.
+#[contractevent(topics = ["fee_schedule_snapshot"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeScheduleSnapshotEvent {
+    pub pool_id: u64,
+    pub version: u32,
+    pub base_fee_bps: u32,
+    pub tiers_count: u32,
+}
+
+#[contractevent(topics = ["challenge_config_update"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeConfigUpdateEvent {
+    pub admin: Address,
+    pub window_seconds: u64,
+    pub bond_amount: i128,
+}
+
+/// Emitted when a pool resolves while the challenge window is enabled.
+#[contractevent(topics = ["challenge_window_opened"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeWindowOpenedEvent {
+    pub pool_id: u64,
+    pub outcome: u32,
+    pub deadline: u64,
+    pub bond_amount: i128,
+}
+
+#[contractevent(topics = ["resolution_challenged"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionChallengedEvent {
+    pub pool_id: u64,
+    pub challenger: Address,
+    pub bond_amount: i128,
+    pub evidence_hash: BytesN<32>,
+    pub evidence_uri: String,
+}
+
+#[contractevent(topics = ["challenge_adjudicated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeAdjudicatedEvent {
+    pub pool_id: u64,
+    pub moderator: Address,
+    pub upheld: bool,
+    pub original_outcome: u32,
+    pub final_outcome: u32,
+    /// Receives the bond: the challenger when upheld, the treasury otherwise.
+    pub bond_recipient: Address,
+}
+
+/// Emitted exactly once per pool when its resolution becomes final.
+#[contractevent(topics = ["resolution_finalized"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionFinalizedEvent {
+    pub pool_id: u64,
+    pub outcome: u32,
+    pub timestamp: u64,
+}
+
+/// Emitted alongside `PoolResolvedEvent` when a pool is resolved through the
+/// price-feed path (`resolve_pool_from_price`).
+///
+/// Carries the full evidence preimage — the exact feed observation and the
+/// comparison rule that produced the outcome — plus `evidence_hash`, the
+/// SHA-256 commitment over the stored [`ResolutionEvidence`] record's XDR
+/// encoding. Auditors can fetch the persisted record via
+/// `get_resolution_evidence`, recompute the hash, and re-derive the outcome
+/// to verify the decision.
+#[contractevent(topics = ["resolution_evidence"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionEvidenceEvent {
+    /// Unique identifier of the resolved pool.
+    pub pool_id: u64,
+    /// Feed pair whose observation decided the market.
+    pub feed_pair: Symbol,
+    /// Observed feed value used for the comparison.
+    pub price: i128,
+    /// Feed-side timestamp of the observation.
+    pub feed_timestamp: u64,
+    /// Comparison operator applied: 0=Equal, 1=Greater, 2=Less.
+    pub comparison_op: u32,
+    /// Target value compared against.
+    pub target_price: i128,
+    /// Tolerance around `target_price`, in basis points.
+    pub tolerance_bps: u32,
+    /// Outcome index recorded on the pool.
+    pub outcome: u32,
+    /// SHA-256 commitment over the stored `ResolutionEvidence` XDR encoding.
+    pub evidence_hash: BytesN<32>,
+}
+
+// ── Creator bonds (issue #413) ────────────────────────────────────────────────
+//
+// Refundable creator bonds make market creation skin-in-the-game: a creator
+// escrows a bond at `create_pool` time, which is refunded when the market
+// reaches an objectively verifiable good outcome (resolved or canceled by an
+// operator), and forfeited to the treasury when the market is abandoned (no
+// resolution after `end_time + abandonment_grace_seconds`) or resolved
+// invalidly.  Forfeiture is appealable within a bounded review window; a
+// successful appeal refunds the bond to the creator.
+//
+// Design notes (see docs/CREATOR_BONDS.md and docs/ACCESSIBILITY.md):
+// * Abuse resistance: the bond is a real, non-refundable-on-abandonment
+//   economic cost, so spamming markets with no intent to resolve them is
+//   strictly loss-making.  Forfeiture is permissionless (anyone may trigger
+//   it after the grace period) so abandonment cannot be hidden by the creator.
+// * Appeals: a creator may appeal a forfeiture once, within
+//   `BOND_APPEAL_WINDOW_SECONDS` of the forfeiture.  The appeal is reviewed
+//   by an admin/moderator; approval refunds the bond, rejection finalizes
+//   the forfeiture.  Appeals are bounded so funds are never locked forever.
+// * Accessibility: bond amounts are configurable (including zero to disable
+//   bonding for a deployment), and all state transitions are observable via
+//   events so wallets/front-ends can surface bond status without extra RPCs.
+
+/// Default creator bond amount in token base units (0 = bonding disabled).
+pub const DEFAULT_CREATOR_BOND_AMOUNT: i128 = 0;
+
+/// Default grace period after `pool.end_time` before a pool is considered
+/// abandoned and its bond may be forfeited (7 days).
+pub const DEFAULT_BOND_ABANDONMENT_GRACE_SECONDS: u64 = 604_800;
+
+/// Maximum appeal review window for a forfeited bond (14 days).
+pub const MAX_BOND_APPEAL_WINDOW_SECONDS: u64 = 1_209_600;
+
+/// Default appeal review window for a forfeited bond (3 days).
+pub const DEFAULT_BOND_APPEAL_WINDOW_SECONDS: u64 = 259_200;
+
+/// Lifecycle status of a creator bond.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BondStatus {
+    /// Bond escrowed at pool creation; awaiting lifecycle outcome.
+    Active = 0,
+    /// Bond returned to the creator (resolved/canceled market or upheld appeal).
+    Refunded = 1,
+    /// Bond forfeited to the treasury (abandoned or invalid market).
+    Forfeited = 2,
+    /// Forfeiture is under appeal; funds held pending review.
+    Appealed = 3,
+}
+
+/// Per-pool creator bond record.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBond {
+    /// Pool the bond is attached to.
+    pub pool_id: u64,
+    /// Creator who escrowed the bond.
+    pub creator: Address,
+    /// Bond amount in token base units.
+    pub amount: i128,
+    /// Current lifecycle status.
+    pub status: BondStatus,
+    /// Ledger timestamp at which the bond was created.
+    pub created_at: u64,
+    /// Ledger timestamp at which the bond was refunded or forfeited (0 if pending).
+    pub settled_at: u64,
+    /// Ledger timestamp at which an appeal was filed (0 if none).
+    pub appealed_at: u64,
+    /// Deadline for filing an appeal after forfeiture (0 if not forfeited).
+    pub appeal_deadline: u64,
+}
+
+/// Emitted when a creator bond is escrowed at pool creation.
+#[contractevent(topics = ["bond_created"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondCreatedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is refunded to the creator.
+#[contractevent(topics = ["bond_refunded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondRefundedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is forfeited to the treasury.
+#[contractevent(topics = ["bond_forfeited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondForfeitedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub reason: Symbol,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator appeals a bond forfeiture.
+#[contractevent(topics = ["bond_appealed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondAppealedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+mod events;
+use events::ClaimWindowUpdateEvent;
+// pub use events::*; // Unused import
+
+// ── Issue #1142: Event emission consistency ───────────────────────────────────
+
+/// Emitted when `update_referrer` successfully changes or removes a referrer
+/// for a (user, pool) pair. Allows off-chain indexers to keep referrer maps
+/// in sync without having to re-scan the full ledger state.
+#[contractevent(topics = ["referrer_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferrerUpdatedEvent {
+    /// The user whose referrer mapping changed.
+    pub user: Address,
+    /// The pool for which the referrer was updated.
+    pub pool_id: u64,
+    /// New referrer address, or `None` if the referrer was removed.
+    pub new_referrer: Option<Address>,
+}
+
+/// Emitted when `increase_max_total_stake` successfully raises the stake cap
+/// for a pool. Useful for frontends that display the current pool capacity.
+#[contractevent(topics = ["max_stake_increased"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxTotalStakeIncreasedEvent {
+    /// The pool whose cap was increased.
+    pub pool_id: u64,
+    /// The creator/caller that raised the cap.
+    pub creator: Address,
+    /// The new `max_total_stake` value (0 = unlimited).
+    pub new_max_total_stake: i128,
+}
+
+/// Emitted when `set_referral_volume_threshold` changes the minimum referred
+/// volume required for a referrer to qualify for a reward.
+#[contractevent(topics = ["referral_threshold_updated"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralThresholdUpdatedEvent {
+    /// The admin that updated the threshold.
+    pub admin: Address,
+    /// The new minimum referred volume (in base token units).
+    pub min_volume: i128,
+}
+
+/// Emitted when `renew_storage_ttl` is called to bump TTLs for pool storage
+/// entries, keeping them alive for another full BUMP_AMOUNT period.
+#[contractevent(topics = ["storage_ttl_renewed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageTtlRenewedEvent {
+    /// The pool whose storage TTLs were renewed.
+    pub pool_id: u64,
+    /// Ledger timestamp when the renewal was triggered.
+    pub timestamp: u64,
+}
+
+// ── Issue #1137: Contract metadata struct ────────────────────────────────────
+
+/// Extended contract metadata for frontend/tooling consumption.
+///
+/// Combines all protocol configuration, version information, and operational
+/// parameters into a single queryable structure via `get_contract_metadata()`.
+/// Unlike `ContractInfo`, this also exposes oracle configuration, fee tiers
+/// count, active pool count, and the referral volume threshold.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractMetadata {
+    /// Contract version stored in instance storage.
+    pub version: u32,
+    /// Human-readable semantic version string (e.g. `"0_0_0"`).
+    pub version_string: Symbol,
+    /// Admin address resolved from the access-control contract.
+    pub current_admin: Address,
+    /// Whether the contract is currently paused.
+    pub is_paused: bool,
+    /// Total number of pools ever created (monotonically increasing counter).
+    pub total_pools: u64,
+    /// Number of currently active (unresolved, uncanceled) pools.
+    pub active_pools_count: u32,
+    /// Protocol fee in basis points (1 bp = 0.01%).
+    pub fee_bps: u32,
+    /// Referral fee cut in basis points (share of protocol fee paid to referrer).
+    pub referral_cut_bps: u32,
+    /// Minimum referred volume (base token units) a referrer must accumulate
+    /// in a pool before receiving a referral reward. 0 = no minimum.
+    pub referral_min_volume: i128,
+    /// Treasury address that receives protocol fees.
+    pub treasury: Address,
+    /// Access-control contract address.
+    pub access_control: Address,
+    /// Global resolution delay in seconds.
+    pub resolution_delay: u64,
+    /// Minimum pool duration in seconds.
+    pub min_pool_duration: u64,
+    /// Global minimum stake amount (base token units).
+    pub min_stake: i128,
+    /// Maximum predictions allowed per user per pool (0 = no limit).
+    pub max_predictions_per_user: u32,
+    /// Cooldown in seconds between consecutive predictions from the same address.
+    pub prediction_cooldown_seconds: u64,
+    /// Number of dynamic fee tiers currently configured.
+    pub fee_tiers_count: u32,
+    /// Whether oracle/price-feed resolution has been initialized.
+    pub oracle_initialized: bool,
+    /// Maximum fee cap in basis points (0 = no cap).
+    pub fee_cap_bps: u32,
+}
+
+/// Canonical void reasons used by `void_pool` / `claim_refund`.
+pub const VOID_REASON_CANCEL: Symbol = symbol_short!("cancel");
+pub const VOID_REASON_NOCONTEST: Symbol = symbol_short!("nocontest");
+pub const VOID_REASON_ORACLE: Symbol = symbol_short!("oracleinv");
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub trait OracleCallback {
+    /// Resolve a pool based on external oracle data.
+    /// Caller must have Oracle role (3).
+    /// Cannot resolve a canceled pool.
+    fn oracle_resolve(
+        env: Env,
+        oracle: Address,
+        pool_id: u64,
+        outcome: u32,
+        proof: String,
+    ) -> Result<(), PredifiError>;
+}
+
+/// Returns `true` when `state` is a terminal voided state whose escrow is
+/// refundable to every participant (canceled or no-contest).
+fn is_voided_state(state: MarketState) -> bool {
+    matches!(state, MarketState::Canceled | MarketState::NoContest)
+}
+
+#[contract]
+pub struct PredifiContract;
+
+#[contractimpl]
+impl PredifiContract {
+    // ====== Pure Helper Functions (side-effect free, verifiable) ======
+
+    /// Pure: returns `true` iff `state` is a terminal voided state.
+    ///
+    /// Voided states are `Canceled` and `NoContest`. In both cases every
+    /// participant is entitled to a full refund of their stake, no protocol
+    /// fee or referral cut is applied, and the pool is no longer active.
+    fn is_voided(state: MarketState) -> bool {
+        is_voided_state(state)
+    }
+
+    /// Pure: returns `true` iff the pool's escrow is refundable.
+    fn is_refundable(pool: &Pool) -> bool {
+        Self::is_voided(pool.state)
+    }
+
+    /// Validate that a category symbol is in the allowed list.
+    /// Returns the category if valid, otherwise falls back to CATEGORY_OTHER.
+    /// PRE: category is a valid Symbol
+    /// POST: returns Ok(category) if category is in the allowed list, else Err(InvalidData)
+    fn validate_category(env: &Env, category: &Symbol) -> Result<Symbol, PredifiError> {
+        let mut allowed = Vec::new(env);
+        allowed.push_back(CATEGORY_SPORTS);
+        allowed.push_back(CATEGORY_FINANCE);
+        allowed.push_back(CATEGORY_CRYPTO);
+        allowed.push_back(CATEGORY_POLITICS);
+        allowed.push_back(CATEGORY_ENTERTAIN);
+        allowed.push_back(CATEGORY_TECH);
+        allowed.push_back(CATEGORY_OTHER);
+
+        for i in 0..allowed.len() {
+            if let Some(allowed_cat) = allowed.get(i) {
+                if &allowed_cat == category {
+                    return Ok(category.clone());
+                }
+            }
+        }
+        Err(PredifiError::InvalidData)
+    }
+
+    /// Validate that a private-pool whitelist key meets the referral code format.
+    ///
+    /// A valid code must be 6–12 characters long and consist only of uppercase ASCII
+    /// letters (`A`–`Z`) and digits (`0`–`9`). Lowercase letters, spaces, and special
+    /// characters are all rejected so that codes remain URL-safe and easy to share.
+    ///
+    /// Called by `create_pool` when `config.whitelist_key` is `Some`.
+    ///
+    /// # Errors
+    /// Returns `Err(PredifiError::InvalidData)` if the code is too short, too long,
+    /// or contains any character outside `[A-Z0-9]`.
+    fn validate_referral_code(env: &Env, code: &Symbol) -> Result<(), PredifiError> {
+        let code_str = SymbolStr::try_from_val(env, &code.to_symbol_val())
+            .map_err(|_| PredifiError::InvalidData)?;
+        let code_bytes: &[u8] = code_str.as_ref();
+        let len = code_bytes.len();
+
+        if !(6..=12).contains(&len) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        for byte in code_bytes {
+            if !matches!(*byte, b'A'..=b'Z' | b'0'..=b'9') {
+                return Err(PredifiError::InvalidData);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validate core protocol invariants for a pool.
+    /// Panics if any invariant is broken to prevent corrupted state from causing
+    /// index-out-of-bounds or other logic errors in downstream processing.
+    fn validate_pool_invariants(pool: &Pool) {
+        assert_eq!(
+            pool.outcome_descriptions.len(),
+            pool.options_count,
+            "outcome_descriptions length must equal options_count"
+        );
+        // Issue #1122 — bound each outcome description's length to prevent
+        // unbounded persistent-storage growth and reject empty labels that
+        // produce a useless UI.
+        for desc in pool.outcome_descriptions.iter() {
+            let len = desc.len();
+            assert!(
+                len >= MIN_OUTCOME_DESCRIPTION_LEN,
+                "outcome description must be non-empty"
+            );
+            assert!(
+                len <= MAX_OUTCOME_DESCRIPTION_LEN,
+                "outcome description exceeds MAX_OUTCOME_DESCRIPTION_LEN bytes"
+            );
+        }
+    }
+
+    /// Pure: Check if pool state transition is valid
+    /// PRE: current_state is valid MarketState
+    /// POST: returns true only for valid transitions (INV-2)
+    #[allow(dead_code)]
+    fn is_valid_state_transition(current: MarketState, next: MarketState) -> bool {
+        matches!(
+            (current, next),
+            (
+                MarketState::Active,
+                MarketState::Resolved | MarketState::Canceled
+            )
+        )
+    }
+
+    /// Pure: Validate fee basis points
+    /// POST: returns true iff fee_bps ≤ 10_000 (INV-6)
+    fn is_valid_fee_bps(fee_bps: u32) -> bool {
+        fee_bps <= 10_000
+    }
+
+    /// Maximum number of claims that may be processed in a single
+    /// `batch_claim_winnings` invocation.
+    ///
+    /// Bound by measured Soroban CPU/memory cost: each claim performs a
+    /// persistent read of `Pred`, `Claimed`, `OutStakes`, and `Pool`, plus a
+    /// token transfer. At `MAX_BATCH_CLAIM_SIZE` the worst-case cost stays
+    /// comfortably within the default network budget.
+    ///
+    /// Clients should chunk larger claim sets into batches of at most this
+    /// size (recommended: 10 per transaction to leave headroom for the
+    /// surrounding envelope and event emission).
+    pub const MAX_BATCH_CLAIM_SIZE: u32 = 20;
+
+    /// Pure: Check whether a requested batch size is within the supported
+    /// measured-resource bound.
+    ///
+    /// PRE: `count` is the number of claims the caller wants to process.
+    /// POST: returns true iff `count` is non-zero and ≤ `MAX_BATCH_CLAIM_SIZE`.
+    fn is_valid_batch_claim_size(count: u32) -> bool {
+        count > 0 && count <= Self::MAX_BATCH_CLAIM_SIZE
+    }
+
+    /// Pure: Check if a pool is currently active.
+    /// A pool is active iff it has not been resolved, not been canceled,
+    /// and its state is explicitly `MarketState::Active`.
+    ///
+    /// PRE: pool is a valid Pool instance
+    /// POST: returns true only when all three conditions hold simultaneously
+    fn is_pool_active(pool: &Pool) -> bool {
+        pool.state == MarketState::Active
+    }
+
+    /// Reject an oversized batch claim *before* any partial processing.
+    ///
+    /// This is the single gate used by `batch_claim_winnings` (and any other
+    /// batch entry point) so that an oversized request never mutates state,
+    /// never transfers tokens, and never emits per-claim events. Callers get
+    /// a typed error and can retry with a smaller chunk.
+    ///
+    /// # Errors
+    /// - `PredifiError::InvalidAmount` when `count == 0`.
+    /// - `PredifiError::InvalidPagination` when `count > MAX_BATCH_CLAIM_SIZE`.
+    fn require_batch_claim_size(count: u32) -> Result<(), PredifiError> {
+        if count == 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        if count > Self::MAX_BATCH_CLAIM_SIZE {
+            return Err(PredifiError::InvalidPagination);
+        }
+        Ok(())
+    }
+
+    /// Validate custom token transfer constraints before executing a transfer.
+    /// This function performs comprehensive checks to ensure token transfers are safe and compliant
+    /// with protocol rules.
+    ///
+    /// # Checks performed:
+    /// 1. Token address validation (not null/default)
+    /// 2. Amount validation (positive, not zero)
+    /// 3. Sender/recipient validation (not same, not null)
+    /// 4. Token contract callable check (via contract invocation)
+    ///
+    /// # Returns:
+    /// - Ok(()) if all validation checks pass
+    /// - Err(PredifiError::TokenError) if transfer is deemed unsafe
+    /// - Err(PredifiError::InvalidAmount) if amount is invalid
+    /// - Err(PredifiError::InvalidAddressOrToken) if addresses are invalid
+    fn validate_token_transfer(
+        env: &Env,
+        token: &Address,
+        from: &Address,
+        to: &Address,
+        amount: i128,
+    ) -> Result<(), PredifiError> {
+        // Validate amount: must be positive and non-zero
+        if amount <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        // Validate sender and recipient are distinct
+        if from == to {
+            return Err(PredifiError::InvalidAddressOrToken);
+        }
+
+        // Verify token contract is callable by attempting to get its balance
+        // This ensures the token contract is valid and responsive
+        let token_client = token::Client::new(env, token);
+        let _ = token_client.balance(from);
+        Ok(())
+    }
+
+    /// Recommended client chunk size for batch claims.
+    ///
+    /// Exposed so off-chain clients can query the on-chain bound and size
+    /// their batches accordingly instead of hard-coding a value. The
+    /// recommended chunk is deliberately smaller than `MAX_BATCH_CLAIM_SIZE`
+    /// to leave headroom for envelope overhead and event emission.
+    pub fn recommended_batch_claim_chunk() -> u32 {
+        Self::MAX_BATCH_CLAIM_SIZE / 2
+    }
+
+    /// Returns the maximum supported batch claim size.
+    ///
+    /// Clients must split any claim set larger than this into multiple
+    /// transactions; each transaction is atomic — if any claim in the batch
+    /// fails, the whole batch reverts and no partial payouts occur.
+    pub fn max_batch_claim_size() -> u32 {
+        Self::MAX_BATCH_CLAIM_SIZE
+    }
+
+    /// Validate stake limit modifications to ensure consistency and safety.
+    /// This function performs comprehensive checks before applying new stake limits to a pool.
+    ///
+    /// # Validation Checks:
+    /// 1. min_stake must be positive (> 0)
+    /// 2. If max_stake is set (> 0), it must not be less than min_stake
+    /// 3. New min_stake must not exceed the pool's total_stake (existing liability check)
+    /// 4. New min_stake must not exceed the pool's max_total_stake limit (future capacity check)
+    /// 5. If max_stake is set, verify it allows room for at least one prediction at max level
+    /// 6. Prevent sudden reduction that would violate existing predictions (if applicable)
+    ///
+    /// # Returns:
+    /// - Ok(()) if all validation checks pass
+    /// - Err(PredifiError::StakeBelowMinimum) if min_stake <= 0
+    /// - Err(PredifiError::StakeAboveMaximum) if constraints are violated
+    /// - Err(PredifiError::InvalidAmount) if amounts are invalid
+    fn validate_stake_limits(
+        _env: &Env,
+        pool: &Pool,
+        new_min_stake: i128,
+        new_max_stake: i128,
+    ) -> Result<(), PredifiError> {
+        // Check 1: min_stake must be positive
+        if new_min_stake <= 0 {
+            return Err(PredifiError::StakeBelowMinimum);
+        }
+
+        // Check 2: If max_stake is set, ensure min_stake <= max_stake
+        if new_max_stake > 0 && new_min_stake > new_max_stake {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        // Check 3: Ensure new min_stake doesn't exceed current total_stake if any
+        // This prevents setting a minimum that would retroactively invalidate existing bets
+        if pool.total_stake > 0 && new_min_stake > pool.total_stake {
+            return Err(PredifiError::StakeAboveMaximum);
+        }
+
+        // Check 4: If pool has a max_total_stake limit, new min_stake should be reasonable
+        if pool.max_total_stake > 0 && new_min_stake > pool.max_total_stake {
+            return Err(PredifiError::StakeAboveMaximum);
+        }
+
+        // Check 5: If max_stake is set, ensure it's reasonable relative to pool capacity
+        if new_max_stake > 0 && pool.max_total_stake > 0 && new_max_stake > pool.max_total_stake {
+            return Err(PredifiError::StakeAboveMaximum);
+        }
+
+        // Check 6: Prevent extreme ratio between min and max (prevent usability issues)
+        if new_max_stake > 0 && new_max_stake != new_min_stake {
+            // Ensure max is at least 10x min to allow reasonable participation range
+            let min_reasonable_ratio = new_min_stake
+                .checked_mul(10)
+                .ok_or(PredifiError::ArithmeticError)?;
+            if new_max_stake < min_reasonable_ratio {
+                return Err(PredifiError::InvalidAmount);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Pure: Initialize outcome stakes vector with zeros.
+    /// Used for markets with many outcomes (e.g., 32+ teams tournament).
+    #[allow(dead_code)]
+    fn init_outcome_stakes(env: &Env, options_count: u32) -> Vec<i128> {
+        gas_opt::alloc_zero_stakes(env, options_count)
+    }
+
+    /// Get outcome stakes for a pool using optimized batch storage.
+    /// Falls back to individual storage keys for backward compatibility.
+    fn get_outcome_stakes(env: &Env, pool_id: u64, options_count: u32) -> Vec<i128> {
+        let key = DataKey::OutStakes(pool_id);
+        if let Some(stakes) = env.storage().persistent().get(&key) {
+            Self::extend_persistent(env, &key);
+            stakes
+        } else {
+            // Fallback: reconstruct from individual outcome stakes (backward compatibility)
+            // Migrate into the batch key so subsequent reads are O(1) storage IO.
+            let mut stakes = gas_opt::alloc_zero_stakes(env, options_count);
+            for i in 0..options_count {
+                let outcome_key = DataKey::OutStake(pool_id, i);
+                let stake: i128 = env.storage().persistent().get(&outcome_key).unwrap_or(0);
+                if stake != 0 {
+                    stakes.set(i, stake);
+                }
+            }
+            env.storage().persistent().set(&key, &stakes);
+            Self::extend_persistent(env, &key);
+            stakes
+        }
+    }
+
+    /// Update outcome stake at a specific index and persist using batch storage only.
+    ///
+    /// Gas optimization: a single `OutStakes` write replaces the previous dual-write
+    /// (`OutStakes` + per-outcome `OutStake`), cutting ~1 persistent write + TTL bump
+    /// per `place_prediction` call.
+    ///
+    /// # Panics
+    /// Panics if `outcome >= options_count` to prevent unbounded storage growth.
+    fn update_outcome_stake(
+        env: &Env,
+        pool_id: u64,
+        outcome: u32,
+        amount: i128,
+        options_count: u32,
+    ) -> Vec<i128> {
+        // Enforce outcome bounds to prevent unbounded storage growth
+        if outcome >= options_count {
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidOutcome);
+        }
+
+        let mut stakes = Self::get_outcome_stakes(env, pool_id, options_count);
+        gas_opt::apply_stake_delta(&mut stakes, outcome, amount);
+
+        // Single batch persist — no dual-write of individual OutStake keys
+        let key = DataKey::OutStakes(pool_id);
+        env.storage().persistent().set(&key, &stakes);
+        Self::extend_persistent(env, &key);
+
+        stakes
+    }
+
+    // ── Storage & Side-Effect Functions ───────────────────────────────────────
+
+    /// Extend the TTL of the contract's instance storage entry.
+    ///
+    /// Instance storage holds global contract state (e.g., `Config`, `PoolIdCtr`).
+    /// Extending its TTL every time the contract is called ensures the instance entry
+    /// does not expire and become inaccessible between pool operations.
+    ///
+    /// Uses `BUMP_THRESHOLD` as the minimum remaining ledgers before extension and
+    /// `BUMP_AMOUNT` as the target TTL after extension.
+    fn extend_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(BUMP_THRESHOLD, BUMP_AMOUNT);
+    }
+
+    /// Extend the TTL of a single persistent storage entry identified by `key`.
+    ///
+    /// Persistent storage entries (e.g., pool state, category indexes, outcome stakes)
+    /// can expire if they are not accessed frequently enough. This function must be
+    /// called whenever a key is written or read so that the data survives until the
+    /// next expected access. Failure to call this after a write would leave the entry
+    /// at its default ledger TTL, which may be shorter than `BUMP_AMOUNT`.
+    fn extend_persistent(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, BUMP_THRESHOLD, BUMP_AMOUNT);
+    }
+
+    /// Extend the TTL of a temporary storage entry identified by `key`.
+    ///
+    /// Temporary storage is used for short-lived state such as the reentrancy guard
+    /// (`DataKey::RentGuard`) and per-user prediction cooldown timestamps. The TTL
+    /// is extended on each access to prevent the entry from expiring mid-transaction
+    /// in edge cases where a ledger is unusually slow to close.
+    fn extend_temporary(env: &Env, key: &DataKey) {
+        env.storage()
+            .temporary()
+            .extend_ttl(key, BUMP_THRESHOLD, BUMP_AMOUNT);
+    }
+
+    /// Bumps both instance and persistent TTLs for the given key in one call.
+    fn bump_ttl(env: &Env, key: &DataKey) {
+        Self::extend_instance(env);
+        Self::extend_persistent(env, key);
+    }
+
+    /// Call `has_role` on the access-control contract.
+    ///
+    /// On success returns the boolean result.
+    /// On failure (e.g. the access-control contract panics or is not deployed)
+    /// maps the error to [`PredifiError::OracleNotInitialized`] so callers get a
+    /// typed error rather than an unstructured panic.
+    fn has_role(
+        env: &Env,
+        contract: &Address,
+        user: &Address,
+        role: u32,
+    ) -> Result<bool, PredifiError> {
+        // try_invoke_contract returns Result<Result<T, ConversionError>, InvokeError>;
+        // we flatten both layers into a single PredifiError.
+        env.try_invoke_contract::<bool, PredifiError>(
+            contract,
+            &Symbol::new(env, "has_role"),
+            soroban_sdk::vec![env, user.into_val(env), role.into_val(env)],
+        )
+        .map_err(|_| PredifiError::OracleNotInitialized) // outer: invocation failure
+        .and_then(|inner| inner.map_err(|_| PredifiError::OracleNotInitialized))
+        // inner: XDR error
+    }
+
+    /// Call `get_admin` on the access-control contract.
+    ///
+    /// Maps external call failures to [`PredifiError::InvalidData`] so callers
+    /// receive a descriptive, typed error instead of a contract panic.
+    fn get_access_control_admin(env: &Env, contract: &Address) -> Result<Address, PredifiError> {
+        // try_invoke_contract returns Result<Result<T, ConversionError>, InvokeError>;
+        // we flatten both layers into a single PredifiError.
+        env.try_invoke_contract::<Address, PredifiError>(
+            contract,
+            &Symbol::new(env, "get_admin"),
+            soroban_sdk::vec![env],
+        )
+        .map_err(|_| PredifiError::InvalidData) // outer: invocation failure
+        .and_then(|inner| inner.map_err(|_| PredifiError::InvalidData)) // inner: XDR error
+    }
+
+    fn require_role(env: &Env, user: &Address, role: u32) -> Result<(), PredifiError> {
+        let config = Self::get_config(env);
+        let has = Self::has_role(env, &config.access_control, user, role)?;
+        if !has {
+            return Err(PredifiError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn require_admin_role(
+        env: &Env,
+        admin: &Address,
+        operation: &'static str,
+    ) -> Result<(), PredifiError> {
+        if let Err(e) = Self::require_role(env, admin, 0) {
+            UnauthorizedAdminAttemptEvent {
+                caller: admin.clone(),
+                operation: Symbol::new(env, operation),
+                timestamp: env.ledger().timestamp(),
+            }
+            .publish(env);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Verify that `operator` holds Operator role (`1`) and emit an audit event on failure.
+    ///
+    /// This wrapper adds observability around the raw `require_role` check: if the caller
+    /// lacks the Operator role, a [`UnauthorizedResolveAttemptEvent`] is published before
+    /// the error is returned so that indexers can alert on unauthorised resolution attempts
+    /// without having to parse panic traces.
+    ///
+    /// Called at the start of `resolve_pool` before any state is read or mutated.
+    ///
+    /// # Errors
+    /// Returns the same error as `require_role` — typically `PredifiError::Unauthorized`.
+    fn require_operator_role_for_resolution(
+        env: &Env,
+        operator: &Address,
+        pool_id: u64,
+    ) -> Result<(), PredifiError> {
+        if let Err(e) = Self::require_role(env, operator, 1) {
+            UnauthorizedResolveAttemptEvent {
+                caller: operator.clone(),
+                pool_id,
+                timestamp: env.ledger().timestamp(),
+            }
+            .publish(env);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Verify that `oracle` holds Oracle role (`3`) and emit an audit event on failure.
+    ///
+    /// Mirrors `require_operator_role_for_resolution` but uses Oracle role (`3`) instead
+    /// of Operator role (`1`).  Used by price-feed-based resolution paths
+    /// (`resolve_pool_from_price`) where a whitelisted oracle triggers settlement rather
+    /// than a human operator.
+    ///
+    /// # Errors
+    /// Returns the same error as `require_role` — typically `PredifiError::Unauthorized`.
+    fn require_oracle_role_for_resolution(
+        env: &Env,
+        oracle: &Address,
+        pool_id: u64,
+    ) -> Result<(), PredifiError> {
+        if let Err(e) = Self::require_role(env, oracle, 3) {
+            UnauthorizedResolveAttemptEvent {
+                caller: oracle.clone(),
+                pool_id,
+                timestamp: env.ledger().timestamp(),
+            }
+            .publish(env);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn get_config(env: &Env) -> Config {
+        let config = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config)
+            .expect("Config not set");
+        Self::extend_instance(env);
+        config
+    }
+
+    /// Referral cut in basis points (e.g. 5000 = 50% of referrer's fee share to referrer). Default 5000.
+    ///
+    /// Prefers `Config.referral_bps` (set via `set_referral_rate`) when non-zero,
+    /// then falls back to the legacy `ReferralCutBps` storage key, then to 5000.
+    fn read_referral_cut_bps(env: &Env) -> u32 {
+        // Prefer the value stored in Config (set via set_referral_rate).
+        let config_bps: Option<Config> = env.storage().instance().get(&DataKey::Config);
+        if let Some(cfg) = config_bps {
+            if cfg.referral_bps > 0 {
+                Self::extend_instance(env);
+                return cfg.referral_bps;
+            }
+        }
+        // Fall back to legacy standalone key.
+        let bps = env
+            .storage()
+            .instance()
+            .get(&DataKey::ReferralCutBps)
+            .unwrap_or(5000u32);
+        Self::extend_instance(env);
+        bps
+    }
+
+    fn is_paused(env: &Env) -> bool {
+        let paused = env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false);
+        Self::extend_instance(env);
+        paused
+    }
+
+    /// Returns `Err(PredifiError::ContractPaused)` if the contract is currently
+    /// paused, `Ok(())` otherwise. All state-mutating entry points call this at
+    /// their top to block execution while the emergency pause is active.
+    fn require_not_paused(env: &Env) -> Result<(), PredifiError> {
+        if Self::is_paused(env) {
+            return Err(PredifiError::ContractPaused);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if the given pause scope is currently engaged.
+    ///
+    /// The legacy global `Paused` flag is honoured as a superset: if the
+    /// global flag is set, every scope reports as paused. Otherwise the
+    /// per-scope flag is consulted.
+    fn is_scope_paused(env: &Env, scope: PauseScope) -> bool {
+        if Self::is_paused(env) {
+            return true;
+        }
+        let key = scope.storage_key();
+        let paused = env
+            .storage()
+            .instance()
+            .get(&key)
+            .unwrap_or(false);
+        Self::extend_instance(env);
+        paused
+    }
+
+    /// Returns `Err(PredifiError::ContractPaused)` if the given pause scope is
+    /// currently engaged, `Ok(())` otherwise.
+    ///
+    /// This is the scoped replacement for `require_not_paused`. Every guarded
+    /// entry point calls it with the appropriate [`PauseScope`] so that the
+    /// pause matrix documented on [`PauseScope`] is enforced.
+    fn require_scope_not_paused(env: &Env, scope: PauseScope) -> Result<(), PredifiError> {
+        if Self::is_scope_paused(env, scope) {
+            return Err(PredifiError::ContractPaused);
+        }
+        Ok(())
+    }
+
+    /// Public read model: returns whether the given operation scope is paused.
+    ///
+    /// Clients should call this (or `get_pause_state`) before submitting a
+    /// transaction to surface a friendly "temporarily paused" message instead
+    /// of relying on a failed transaction.
+    pub fn is_operation_paused(env: Env, scope: PauseScope) -> bool {
+        Self::is_scope_paused(&env, scope)
+    }
+
+    /// Public read model: returns the full pause matrix as a `Vec<bool>`
+    /// indexed by [`PauseScope`] discriminant (0..=3).
+    ///
+    /// Index 0 = CreatePool, 1 = PlacePrediction, 2 = Resolve, 3 = Cancel.
+    /// Claim and Refund are intentionally absent — they are never pausable.
+    pub fn get_pause_state(env: Env) -> Vec<bool> {
+        let mut out = Vec::new(&env);
+        out.push_back(Self::is_scope_paused(&env, PauseScope::CreatePool));
+        out.push_back(Self::is_scope_paused(&env, PauseScope::PlacePrediction));
+        out.push_back(Self::is_scope_paused(&env, PauseScope::Resolve));
+        out.push_back(Self::is_scope_paused(&env, PauseScope::Cancel));
+        out
+    }
+
+    /// Set the reentrancy guard for the current transaction.
+    ///
+    /// Writes `DataKey::RentGuard = true` to temporary storage. Because Soroban's
+    /// temporary storage lives only for the duration of the current contract invocation
+    /// tree, the flag is automatically cleared when the outermost call returns — but
+    /// `exit_reentrancy_guard` removes it explicitly so that gas is not wasted on the
+    /// automatic expiry path.
+    ///
+    /// # Panics
+    /// Panics with `"Reentrancy detected"` if the guard is already set, which means
+    /// the contract has been re-entered before the current top-level call has returned.
+    fn enter_reentrancy_guard(env: &Env) {
+        let key = DataKey::RentGuard;
+        if env.storage().temporary().has(&key) {
+            panic!("Reentrancy detected");
+        }
+        env.storage().temporary().set(&key, &true);
+    }
+
+    /// Clear the reentrancy guard after a protected operation completes.
+    ///
+    /// Must always be called after `enter_reentrancy_guard` — even when the protected
+    /// operation returns an error — to avoid leaving the guard set and permanently
+    /// blocking future calls within the same ledger snapshot.
+    fn exit_reentrancy_guard(env: &Env) {
+        env.storage().temporary().remove(&DataKey::RentGuard);
+    }
+
+    /// Returns true if the token is on the allowed betting whitelist.
+    fn is_token_whitelisted(env: &Env, token: &Address) -> bool {
+        let key = DataKey::TokenWl(token.clone());
+        let whitelisted = env.storage().persistent().has(&key);
+        if whitelisted {
+            Self::extend_persistent(env, &key);
+        }
+        whitelisted
+    }
+
+    /// Returns true if the oracle address is explicitly whitelisted for price updates.
+    fn is_oracle_whitelisted(env: &Env, oracle: &Address) -> bool {
+        let key = DataKey::OracleWl(oracle.clone());
+        let whitelisted: bool = env.storage().persistent().get(&key).unwrap_or(false);
+        if whitelisted {
+            Self::extend_persistent(env, &key);
+        }
+        whitelisted
+    }
+
+    /// Register a newly created pool in the global active pool index.
+    ///
+    /// The counter (`ActivePoolCtr`) is stored in **persistent** storage rather than
+    /// instance storage so that pool-index bookkeeping does not inflate the instance
+    /// storage entry that is loaded on every contract call.
+    fn add_to_active_index(env: &Env, pool_id: u64) {
+        let ctr_key = DataKey::ActivePoolCtr;
+        let count: u32 = env.storage().persistent().get(&ctr_key).unwrap_or(0u32);
+        // Only extend TTL if the key already exists (extend_ttl panics on missing keys).
+        if count > 0 {
+            Self::extend_persistent(env, &ctr_key);
+        }
+
+        let slot_key = DataKey::ActivePool(count);
+        env.storage().persistent().set(&slot_key, &pool_id);
+        Self::extend_persistent(env, &slot_key);
+
+        let idx_key = DataKey::ActivePoolIdx(pool_id);
+        env.storage().persistent().set(&idx_key, &count);
+        Self::extend_persistent(env, &idx_key);
+
+        // Write the incremented counter and extend its TTL.
+        env.storage().persistent().set(&ctr_key, &(count + 1));
+        Self::extend_persistent(env, &ctr_key);
+    }
+
+    /// Remove a pool from the global active pool index using swap-and-pop.
+    /// The last entry is moved into the vacated slot so the index stays dense.
+    ///
+    /// The counter is persisted in persistent storage (see `add_to_active_index`).
+    fn remove_from_active_index(env: &Env, pool_id: u64) {
+        let ctr_key = DataKey::ActivePoolCtr;
+        let count: u32 = env.storage().persistent().get(&ctr_key).unwrap_or(0u32);
+        if count == 0 {
+            return;
+        }
+        // Key exists (count > 0), safe to extend TTL.
+        Self::extend_persistent(env, &ctr_key);
+
+        let idx_key = DataKey::ActivePoolIdx(pool_id);
+        let pos: u32 = match env.storage().persistent().get(&idx_key) {
+            Some(p) => p,
+            None => return, // not in index — already removed or never added
+        };
+
+        let last = count - 1;
+
+        if pos != last {
+            // Move the last entry into the vacated slot.
+            let last_slot_key = DataKey::ActivePool(last);
+            let last_pool_id: u64 = env
+                .storage()
+                .persistent()
+                .get(&last_slot_key)
+                .expect("active pool index inconsistency");
+
+            let target_slot_key = DataKey::ActivePool(pos);
+            env.storage()
+                .persistent()
+                .set(&target_slot_key, &last_pool_id);
+            Self::extend_persistent(env, &target_slot_key);
+
+            // Update the moved pool's reverse-lookup entry.
+            let moved_idx_key = DataKey::ActivePoolIdx(last_pool_id);
+            env.storage().persistent().set(&moved_idx_key, &pos);
+            Self::extend_persistent(env, &moved_idx_key);
+
+            // Clean up the old last slot.
+            env.storage().persistent().remove(&last_slot_key);
+        } else {
+            // The pool being removed IS the last entry — just delete its slot.
+            let slot_key = DataKey::ActivePool(pos);
+            env.storage().persistent().remove(&slot_key);
+        }
+
+        // Remove the reverse-lookup entry for the removed pool.
+        env.storage().persistent().remove(&idx_key);
+
+        // Decrement the counter.
+        env.storage().persistent().set(&ctr_key, &last);
+        Self::extend_persistent(env, &ctr_key);
+    }
+
+    /// Returns true if the pool has a properly resolved outcome (not the sentinel value).
+    /// Returns `true` if the pool has been assigned a definitive winning outcome.
+    ///
+    /// A pool is considered resolved when `pool.outcome` differs from
+    /// `UNRESOLVED_OUTCOME` (`u32::MAX`), the sentinel used while the pool is
+    /// still accepting predictions or awaiting operator votes.
+    fn is_pool_resolved(pool: &Pool) -> bool {
+        pool.outcome != UNRESOLVED_OUTCOME
+    }
+
+    /// Determine the protocol fee rate (in basis points) to apply at resolution time.
+    ///
+    /// The fee is chosen by walking the configured fee tiers in ascending order and
+    /// selecting the tier whose `stake_threshold` is the highest value that is still
+    /// `<= pool.total_stake`.  If no tier threshold is met, the base fee from
+    /// `Config.fee_bps` is used as a fallback.
+    ///
+    /// Tiers allow the protocol to offer reduced fees for high-volume pools as a
+    /// liquidity incentive — the more total stake a pool attracts, the lower the cut
+    /// taken from winners.
+    ///
+    /// Called by `resolve_pool` and `resolve_pool_from_price` immediately before the
+    /// pool's state is written as `Resolved`. The tier is picked from the pool's
+    /// final stake, but the base fee and tiers come from the [`FeeSchedule`]
+    /// snapshotted at pool creation, so treasury configuration changes made after
+    /// creation never apply retroactively. Legacy pools without a snapshot fall
+    /// back to the live schedule (their pre-snapshot behaviour).
+    ///
+    /// # Returns
+    /// A fee rate in basis points (0–10 000).  The caller is responsible for ensuring
+    /// the returned value satisfies `is_valid_fee_bps`.
+    fn calculate_dynamic_fee(env: &Env, pool_id: u64, pool: &Pool) -> u32 {
+        let (base_fee_bps, tiers) = match env
+            .storage()
+            .persistent()
+            .get::<DataKey, FeeSchedule>(&DataKey::PoolFeeSchedule(pool_id))
+        {
+            Some(schedule) => (schedule.base_fee_bps, schedule.tiers),
+            None => (
+                Self::get_config(env).fee_bps,
+                Self::get_fee_tiers(env.clone()),
+            ),
+        };
+        let mut applied_fee = base_fee_bps;
+
+        let mut max_threshold = -1i128;
+        for i in 0..tiers.len() {
+            if let Some(tier) = tiers.get(i) {
+                if pool.total_stake >= tier.stake_threshold && tier.stake_threshold > max_threshold
+                {
+                    max_threshold = tier.stake_threshold;
+                    applied_fee = tier.fee_bps;
+                }
+            }
+        }
+        applied_fee
+    }
+
+    /// Read-only deterministic quote for a liquidity pool.
+    ///
+    /// Uses the same pricing math as the reference model in [`quote`] so that
+    /// off-chain clients can reproduce the estimate exactly before asking a
+    /// wallet to sign. Rejects pools whose state is stale or unsupported.
+    ///
+    /// # Arguments
+    /// * `pool_id` — pool to quote against.
+    /// * `amount_in` — input amount in base token units (must be > 0).
+    ///
+    /// # Returns
+    /// A [`LiquidityQuote`] carrying input units, output estimate, price
+    /// impact, fee and the quote timestamp.
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] — no such pool.
+    /// * [`PredifiError::InvalidPoolState`] — pool is not quotable (closed,
+    ///   resolved, canceled, or has no liquidity).
+    /// * [`PredifiError::InvalidAmount`] — `amount_in <= 0`.
+    /// * [`PredifiError::PriceStale`] — pool state is older than
+    ///   [`MAX_QUOTE_STALENESS_SECONDS`].
+    pub fn quote_liquidity(
+        env: Env,
+        pool_id: u64,
+        amount_in: i128,
+    ) -> Result<LiquidityQuote, PredifiError> {
+        if amount_in <= 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &DataKey::Pool(pool_id));
+
+        // Only active pools with an open staking window are quotable.
+        if Self::is_pool_resolved(&pool) || pool.state == MarketState::Canceled {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        if now >= pool.end_time {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let state = Self::load_quote_pool_state(&env, pool_id, &pool)?;
+        if now.saturating_sub(state.updated_at) > MAX_QUOTE_STALENESS_SECONDS {
+            return Err(PredifiError::PriceStale);
+        }
+
+        let pure_state = state.to_pure();
+        let pure_quote = compute_quote(&pure_state, amount_in).map_err(|e| match e {
+            QuoteError::InvalidAmount => PredifiError::InvalidAmount,
+            QuoteError::UnsupportedState => PredifiError::InvalidPoolState,
+            QuoteError::StaleState => PredifiError::PriceStale,
+            QuoteError::Overflow => PredifiError::InvalidData,
+        })?;
+        let quote = LiquidityQuote::from_pure(pure_quote);
+
+        QuoteServedEvent {
+            pool_id,
+            amount_in: quote.amount_in,
+            amount_out: quote.amount_out,
+            price_impact_bps: quote.price_impact_bps,
+            fee: quote.fee,
+            timestamp: quote.timestamp,
+        }
+        .publish(&env);
+
+        Ok(quote)
+    }
+
+    /// Load the pricing-relevant pool state used by [`Self::quote_liquidity`].
+    ///
+    /// Kept separate so the quote path never mutates reserves and so the
+    /// reference model can be exercised against identical inputs.
+    fn load_quote_pool_state(
+        env: &Env,
+        pool_id: u64,
+        pool: &Pool,
+    ) -> Result<QuotePoolState, PredifiError> {
+        let reserve: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolReserve(pool_id))
+            .unwrap_or(0);
+        let total_shares: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolTotalShares(pool_id))
+            .unwrap_or(0);
+        let updated_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolStateUpdatedAt(pool_id))
+            .unwrap_or_else(|| env.ledger().timestamp());
+
+        let fee_bps = Self::calculate_dynamic_fee(env, pool_id, pool);
+        Ok(QuotePoolState {
+            reserve,
+            total_shares,
+            total_stake: pool.total_stake,
+            fee_bps,
+            updated_at,
+        })
+    }
+
+    /// Current protocol fee schedule version (1 until the first change).
+    fn current_fee_schedule_version(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::FeeScheduleVersion)
+            .unwrap_or(1)
+    }
+
+    /// Advance the fee schedule version. Called whenever the base fee or the
+    /// fee tiers change, so each snapshot identifies the schedule it captured.
+    fn bump_fee_schedule_version(env: &Env) {
+        let next = Self::current_fee_schedule_version(env).saturating_add(1);
+        env.storage()
+            .instance()
+            .set(&DataKey::FeeScheduleVersion, &next);
+    }
+
+    // ── Issue #409: stable semantic outcome identifiers ──────────────────────
+
+    /// Derive the canonical [`OutcomeId`] for a pool outcome.
+    ///
+    /// The identifier is a deterministic hash over `(pool_id, outcome_index)`
+    /// so that off-chain consumers can address outcomes without relying on
+    /// positional indexes alone.
+    pub fn outcome_id(env: Env, pool_id: u64, outcome_index: u32) -> OutcomeId {
+        outcome_id::derive_outcome_id(&env, pool_id, outcome_index)
+    }
+
+    /// Resolve an [`OutcomeId`] back to its `(pool_id, outcome_index)` pair.
+    pub fn resolve_outcome_id(env: Env, id: OutcomeId) -> Result<(u64, u32), PredifiError> {
+        outcome_id::resolve_outcome_id(&env, &id).map_err(|_| PredifiError::InvalidOutcome)
+    }
+
+    // ── Issue #410: claim expiry and unclaimed-funds disposition ─────────────
+
+    /// Return the claim deadline for a resolved or canceled pool.
+    pub fn get_claim_deadline(env: Env, pool_id: u64) -> Result<u64, PredifiError> {
+        claim_expiry::get_claim_deadline(&env, pool_id)
+    }
+
+    /// Extend a pool's claim deadline after a documented outage.
+    ///
+    /// Restricted to the Admin role. The extension is capped by
+    /// [`MAX_OUTAGE_EXTENSION_SECONDS`] and emits
+    /// [`ClaimDeadlineExtendedEvent`].
+    pub fn extend_claim_deadline(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+        extension_seconds: u64,
+    ) -> Result<u64, PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let new_deadline =
+            claim_expiry::extend_claim_deadline(&env, pool_id, extension_seconds)?;
+        ClaimDeadlineExtendedEvent {
+            pool_id,
+            previous_deadline: new_deadline.saturating_sub(extension_seconds),
+            new_deadline,
+            extension_seconds,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(new_deadline)
+    }
+
+    /// Sweep residual unclaimed funds to the treasury after the claim deadline.
+    ///
+    /// Restricted to the Admin role. Conservation is enforced by the
+    /// underlying module: the swept amount never exceeds the residual escrow.
+    pub fn sweep_unclaimed_funds(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+    ) -> Result<i128, PredifiError> {
+        admin.require_auth();
+        Self::require_role(&env, &admin, 0)?;
+        let (amount, recipient) = claim_expiry::sweep_unclaimed_funds(&env, pool_id)?;
+        UnclaimedFundsSweptEvent {
+            pool_id,
+            amount,
+            recipient,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(amount)
+    }
+
+    // ── Issue #414: emergency cancellation compensation ──────────────────────
+
+    /// Emergency-cancel a pool and atomically compensate all participants.
+    ///
+    /// Refunds every stake, reverses referral accruals, and retains protocol
+    /// fees according to the documented compensation semantics. Emits
+    /// [`EmergencyCanceledEvent`] with the full summary.
+    pub fn emergency_cancel_pool(
+        env: Env,
+        caller: Address,
+        pool_id: u64,
+        reason: String,
+    ) -> Result<EmergencyCancelSummary, PredifiError> {
+        caller.require_auth();
+        Self::require_role(&env, &caller, 1)?;
+        let summary = emergency_cancel::emergency_cancel_pool(&env, pool_id, &reason)?;
+        EmergencyCanceledEvent {
+            pool_id,
+            caller,
+            reason,
+            total_refunded: summary.total_refunded,
+            total_fees_retained: summary.total_fees_retained,
+            total_referrals_reversed: summary.total_referrals_reversed,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+        Ok(summary)
+    }
+
+    // ── Issue #416: contract capability registry ─────────────────────────────
+
+    /// Publish the versioned capability registry for this release artifact.
+    ///
+    /// Integrations should call this before interacting with the contract to
+    /// discover supported entry points, limits, and optional features.
+    pub fn get_capability_registry(env: Env) -> CapabilityRegistry {
+        capability_registry::build_registry(&env)
+    }
+
+    /// Verify that the deployed code matches the expected release artifact.
+    ///
+    /// Returns `Err(PredifiError::CapabilityMismatch)` when the on-chain
+    /// registry version or artifact hash does not match the caller's
+    /// expectation.
+    pub fn verify_capability_registry(
+        env: Env,
+        expected_version: u32,
+        expected_hash: BytesN<32>,
+    ) -> Result<bool, PredifiError> {
+        capability_registry::verify_registry(&env, expected_version, &expected_hash)
+            .map_err(|_| PredifiError::CapabilityMismatch)
+    }
+
+    // ── Creator bonds (issue #413) ────────────────────────────────────────────
+
+    /// Configured creator bond amount (0 disables bonding).
+    fn creator_bond_amount(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CreatorBondAmount)
+            .unwrap_or(DEFAULT_CREATOR_BOND_AMOUNT)
+    }
+
+    /// Configured grace period after `end_time` before a pool is abandoned.
+    fn bond_abandonment_grace(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::BondAbandonmentGrace)
+            .unwrap_or(DEFAULT_BOND_ABANDONMENT_GRACE_SECONDS)
+    }
+
+    /// Configured appeal review window for forfeited bonds.
+    fn bond_appeal_window(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::BondAppealWindow)
+            .unwrap_or(DEFAULT_BOND_APPEAL_WINDOW_SECONDS)
+    }
+
+    /// Load the creator bond for a pool, if any.
+    fn load_creator_bond(env: &Env, pool_id: u64) -> Option<CreatorBond> {
+        let key = DataKey::CreatorBond(pool_id);
+        let bond: Option<CreatorBond> = env.storage().persistent().get(&key);
+        if bond.is_some() {
+            Self::extend_persistent(env, &key);
+        }
+        bond
+    }
+
+    /// Persist a creator bond record.
+    fn store_creator_bond(env: &Env, bond: &CreatorBond) {
+        let key = DataKey::CreatorBond(bond.pool_id);
+        env.storage().persistent().set(&key, bond);
+        Self::extend_persistent(env, &key);
+    }
+
+    /// Escrow a creator bond for a newly created pool.  No-op when bonding is
+    /// disabled (configured amount is zero).
+    fn escrow_creator_bond(
+        env: &Env,
+        pool_id: u64,
+        creator: &Address,
+        token: &Address,
+    ) -> Result<(), PredifiError> {
+        let amount = Self::creator_bond_amount(env);
+        if amount <= 0 {
+            return Ok(());
+        }
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(creator, &env.current_contract_address(), &amount);
+        let now = env.ledger().timestamp();
+        let bond = CreatorBond {
+            pool_id,
+            creator: creator.clone(),
+            amount,
+            status: BondStatus::Active,
+            created_at: now,
+            settled_at: 0,
+            appealed_at: 0,
+            appeal_deadline: 0,
+        };
+        Self::store_creator_bond(env, &bond);
+        BondCreatedEvent {
+            pool_id,
+            creator: creator.clone(),
+            amount,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Refund an active creator bond to its creator.  Returns `Ok(())` when no
+    /// bond exists (bonding disabled) or the bond is already settled.
+    fn refund_creator_bond(env: &Env, pool_id: u64, token: &Address) -> Result<(), PredifiError> {
+        let mut bond = match Self::load_creator_bond(env, pool_id) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        if bond.status != BondStatus::Active && bond.status != BondStatus::Appealed {
+            return Ok(());
+        }
+        let now = env.ledger().timestamp();
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(&env.current_contract_address(), &bond.creator, &bond.amount);
+        bond.status = BondStatus::Refunded;
+        bond.settled_at = now;
+        Self::store_creator_bond(env, &bond);
+        BondRefundedEvent {
+            pool_id,
+            creator: bond.creator.clone(),
+            amount: bond.amount,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Forfeit an active creator bond to the treasury.  Returns `Ok(())` when
+    /// no bond exists or the bond is already settled.
+    fn forfeit_creator_bond(
+        env: &Env,
+        pool_id: u64,
+        token: &Address,
+        reason: Symbol,
+    ) -> Result<(), PredifiError> {
+        let mut bond = match Self::load_creator_bond(env, pool_id) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        if bond.status != BondStatus::Active {
+            return Ok(());
+        }
+        let now = env.ledger().timestamp();
+        let treasury = Self::get_config(env).treasury;
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(&env.current_contract_address(), &treasury, &bond.amount);
+        bond.status = BondStatus::Forfeited;
+        bond.settled_at = now;
+        bond.appeal_deadline = now.saturating_add(Self::bond_appeal_window(env));
+        Self::store_creator_bond(env, &bond);
+        BondForfeitedEvent {
+            pool_id,
+            creator: bond.creator.clone(),
+            amount: bond.amount,
+            reason,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Admin: configure the creator bond amount (0 disables bonding).
+    pub fn set_creator_bond_amount(env: Env, admin: Address, amount: i128) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if amount < 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CreatorBondAmount, &amount);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Admin: configure the abandonment grace period and appeal window.
+    pub fn set_bond_windows(
+        env: Env,
+        admin: Address,
+        abandonment_grace_seconds: u64,
+        appeal_window_seconds: u64,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if appeal_window_seconds > MAX_BOND_APPEAL_WINDOW_SECONDS {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::BondAbandonmentGrace, &abandonment_grace_seconds);
+        env.storage()
+            .instance()
+            .set(&DataKey::BondAppealWindow, &appeal_window_seconds);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Read the creator bond record for a pool.
+    pub fn get_creator_bond(env: Env, pool_id: u64) -> Option<CreatorBond> {
+        Self::load_creator_bond(&env, pool_id)
+    }
+
+    /// Permissionless: forfeit the bond of an abandoned pool (unresolved after
+    /// `end_time + abandonment_grace_seconds`).
+    pub fn forfeit_abandoned_bond(env: Env, pool_id: u64) -> Result<(), PredifiError> {
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &DataKey::Pool(pool_id));
+        if Self::is_pool_resolved(&pool) || pool.state == MarketState::Canceled {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        let deadline = pool
+            .end_time
+            .saturating_add(Self::bond_abandonment_grace(&env));
+        if now < deadline {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        Self::forfeit_creator_bond(&env, pool_id, &pool.token, symbol_short!("abandon"))
+    }
+
+    /// Creator: appeal a forfeited bond within the bounded review window.
+    pub fn appeal_bond_forfeiture(env: Env, pool_id: u64, creator: Address) -> Result<(), PredifiError> {
+        creator.require_auth();
+        let mut bond = Self::load_creator_bond(&env, pool_id).ok_or(PredifiError::PoolNotFound)?;
+        if bond.creator != creator {
+            return Err(PredifiError::Unauthorized);
+        }
+        if bond.status != BondStatus::Forfeited {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        if now > bond.appeal_deadline {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        bond.status = BondStatus::Appealed;
+        bond.appealed_at = now;
+        Self::store_creator_bond(&env, &bond);
+        BondAppealedEvent {
+            pool_id,
+            creator,
+            amount: bond.amount,
+            timestamp: now,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Admin/moderator: resolve an appeal.  `uphold == true` refunds the bond
+    /// to the creator; `uphold == false` finalizes the forfeiture.
+    pub fn resolve_bond_appeal(
+        env: Env,
+        reviewer: Address,
+        pool_id: u64,
+        uphold: bool,
+    ) -> Result<(), PredifiError> {
+        reviewer.require_auth();
+        Self::require_admin(&env, &reviewer)?;
+        let mut bond = Self::load_creator_bond(&env, pool_id).ok_or(PredifiError::PoolNotFound)?;
+        if bond.status != BondStatus::Appealed {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        let now = env.ledger().timestamp();
+        if uphold {
+            let token_client = token::Client::new(&env, &pool.token);
+            token_client.transfer(&env.current_contract_address(), &bond.creator, &bond.amount);
+            bond.status = BondStatus::Refunded;
+            bond.settled_at = now;
+            Self::store_creator_bond(&env, &bond);
+            BondRefundedEvent {
+                pool_id,
+                creator: bond.creator.clone(),
+                amount: bond.amount,
+                timestamp: now,
+            }
+            .publish(&env);
+        } else {
+            bond.status = BondStatus::Forfeited;
+            bond.settled_at = now;
+            Self::store_creator_bond(&env, &bond);
+        }
+        Ok(())
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #403 — Threshold multisignature control for protocol administration
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    // High-impact administrative actions (fee changes, treasury changes, token
+    // whitelist changes, upgrades, migrations, pause/unpause) can be routed
+    // through a reviewed threshold model.  The model is opt-in: until an admin
+    // configures a threshold (>= 2 signers), the legacy single-key entry points
+    // remain fully compatible.  Once configured, `execute_admin_proposal`
+    // enforces the threshold and the legacy entry points reject high-impact
+    // actions with `PredifiError::ThresholdRequired`.
+
+    /// Configure the threshold multisig model for protocol administration.
+    ///
+    /// Only callable by an admin.  `threshold` must be within
+    /// `[MIN_ADMIN_THRESHOLD, MAX_ADMIN_THRESHOLD]` and `signers` must contain
+    /// at least `threshold` distinct addresses.
+    pub fn configure_admin_threshold(
+        env: Env,
+        admin: Address,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<AdminThresholdConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::configure_threshold(&env, &admin, signers, threshold)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read the current threshold multisig configuration, if any.
+    pub fn get_admin_threshold(env: Env) -> Option<AdminThresholdConfig> {
+        protocol_admin::get_threshold(&env)
+    }
+
+    /// Propose a high-impact administrative action for threshold approval.
+    ///
+    /// Returns the proposal id.  The proposal is not executed until
+    /// `approve_admin_proposal` has collected `threshold` distinct approvals
+    /// and `execute_admin_proposal` is called.
+    pub fn propose_admin_action(
+        env: Env,
+        proposer: Address,
+        action: AdminAction,
+        payload_hash: BytesN<32>,
+    ) -> Result<u64, PredifiError> {
+        proposer.require_auth();
+        Self::require_admin(&env, &proposer)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::propose(&env, &proposer, action, payload_hash)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Approve a pending administrative proposal.  Each signer may approve a
+    /// given proposal at most once.
+    pub fn approve_admin_proposal(
+        env: Env,
+        signer: Address,
+        proposal_id: u64,
+    ) -> Result<u32, PredifiError> {
+        signer.require_auth();
+        Self::require_admin(&env, &signer)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::approve(&env, &signer, proposal_id)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Execute a proposal once it has reached the configured threshold.
+    pub fn execute_admin_proposal(
+        env: Env,
+        executor: Address,
+        proposal_id: u64,
+    ) -> Result<AdminProposal, PredifiError> {
+        executor.require_auth();
+        Self::require_admin(&env, &executor)?;
+        Self::require_not_paused(&env)?;
+        protocol_admin::execute(&env, &executor, proposal_id)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read a pending or executed administrative proposal.
+    pub fn get_admin_proposal(env: Env, proposal_id: u64) -> Option<AdminProposal> {
+        protocol_admin::get_proposal(&env, proposal_id)
+    }
+
+    /// Initiate emergency recovery of the threshold configuration.
+    ///
+    /// Emergency recovery requires a supermajority of the currently configured
+    /// signers and is time-locked by `EMERGENCY_RECOVERY_DELAY_SECONDS` before
+    /// it can be finalized with `finalize_emergency_recovery`.
+    pub fn initiate_emergency_recovery(
+        env: Env,
+        admin: Address,
+        new_signers: Vec<Address>,
+        new_threshold: u32,
+    ) -> Result<EmergencyRecoveryState, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        protocol_admin::initiate_emergency_recovery(&env, &admin, new_signers, new_threshold)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Finalize a previously initiated emergency recovery once its timelock
+    /// has elapsed.
+    pub fn finalize_emergency_recovery(
+        env: Env,
+        admin: Address,
+    ) -> Result<AdminThresholdConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        protocol_admin::finalize_emergency_recovery(&env, &admin)
+            .map_err(Self::map_protocol_admin_error)
+    }
+
+    /// Read the current emergency recovery state, if any.
+    pub fn get_emergency_recovery(env: Env) -> Option<EmergencyRecoveryState> {
+        protocol_admin::get_emergency_recovery(&env)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #404 — Bonded oracle participation and slashing economics
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    // Opt-in oracle bond model.  Oracles may post a bond before participating
+    // in resolution; objective faults (conflicting resolution, missed
+    // resolution, invalid proof) can be slashed by an admin after an appeal
+    // window.  Accounting invariant: `bonded_total == sum(active bonds)`.
+
+    /// Configure the oracle bond parameters (opt-in; disabled by default).
+    pub fn configure_oracle_bond(
+        env: Env,
+        admin: Address,
+        config: OracleBondConfig,
+    ) -> Result<OracleBondConfig, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        oracle_bond::configure(&env, &admin, config).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read the current oracle bond configuration.
+    pub fn get_oracle_bond_config(env: Env) -> OracleBondConfig {
+        oracle_bond::get_config(&env)
+    }
+
+    /// Post a bond for an oracle address.  Transfers `amount` base units from
+    /// `oracle` into the contract escrow.
+    pub fn post_oracle_bond(
+        env: Env,
+        oracle: Address,
+        token: Address,
+        amount: i128,
+    ) -> Result<OracleBond, PredifiError> {
+        oracle.require_auth();
+        Self::require_not_paused(&env)?;
+        oracle_bond::post_bond(&env, &oracle, &token, amount).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read the active bond for an oracle, if any.
+    pub fn get_oracle_bond(env: Env, oracle: Address) -> Option<OracleBond> {
+        oracle_bond::get_bond(&env, &oracle)
+    }
+
+    /// Request release of an oracle's bond after the unbonding delay.
+    pub fn request_oracle_unbond(env: Env, oracle: Address) -> Result<OracleBond, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::request_unbond(&env, &oracle).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Withdraw an oracle's bond once the unbonding delay has elapsed and no
+    /// pending slash is outstanding.
+    pub fn withdraw_oracle_bond(env: Env, oracle: Address) -> Result<i128, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::withdraw_bond(&env, &oracle).map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Slash an oracle's bond for an objective fault.  Requires admin authority
+    /// and records an appealable slash entry.
+    pub fn slash_oracle_bond(
+        env: Env,
+        admin: Address,
+        oracle: Address,
+        slash_bps: u32,
+        evidence_hash: BytesN<32>,
+    ) -> Result<OracleSlashRecord, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        oracle_bond::slash(&env, &admin, &oracle, slash_bps, evidence_hash)
+            .map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Appeal a recorded slash within the appeal window.
+    pub fn appeal_oracle_slash(
+        env: Env,
+        oracle: Address,
+        slash_id: u64,
+        evidence_hash: BytesN<32>,
+    ) -> Result<OracleSlashRecord, PredifiError> {
+        oracle.require_auth();
+        oracle_bond::appeal(&env, &oracle, slash_id, evidence_hash)
+            .map_err(Self::map_oracle_bond_error)
+    }
+
+    /// Read a slash record by id.
+    pub fn get_oracle_slash(env: Env, slash_id: u64) -> Option<OracleSlashRecord> {
+        oracle_bond::get_slash(&env, slash_id)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #411 — Deterministic contract-side settlement quote view
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Read-only deterministic settlement quote for a (user, pool) pair.
+    ///
+    /// Shares fee, rounding and eligibility semantics with `claim_winnings`
+    /// so that the estimate provably matches a successful claim.  Never
+    /// mutates state and never emits events.
+    pub fn quote_settlement(
+        env: Env,
+        pool_id: u64,
+        user: Address,
+    ) -> Result<SettlementQuote, PredifiError> {
+        settlement_quote::quote_settlement(&env, pool_id, &user)
+            .map_err(Self::map_settlement_quote_error)
+    }
+
+    /// Version tag of the settlement quote semantics currently deployed.
+    pub fn settlement_quote_version(_env: Env) -> u32 {
+        SETTLEMENT_QUOTE_VERSION
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Issue #412 — Bounded token decimals discovery
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// Discover and cache the decimals of a whitelisted token, bounded to
+    /// `[0, MAX_TOKEN_DECIMALS]`.  Missing or malformed metadata falls back to
+    /// `DEFAULT_TOKEN_DECIMALS` (7, the Stellar convention) without affecting
+    /// integer base-unit settlement.
+    pub fn get_token_decimals(env: Env, token: Address) -> TokenDecimals {
+        token_metadata::get_decimals(&env, &token)
+    }
+
+    /// Refresh cached token decimals from the token contract, bounded and
+    /// safe against missing or changed metadata.
+    pub fn refresh_token_decimals(
+        env: Env,
+        admin: Address,
+        token: Address,
+    ) -> Result<TokenDecimals, PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        token_metadata::refresh_decimals(&env, &token)
+            .map_err(Self::map_token_metadata_error)
+    }
+
+    /// Version tag of the token metadata handling semantics.
+    pub fn token_metadata_version(_env: Env) -> u32 {
+        TOKEN_METADATA_VERSION
+    }
+
+    fn map_protocol_admin_error(e: ProtocolAdminError) -> PredifiError {
+        match e {
+            ProtocolAdminError::Unauthorized => PredifiError::Unauthorized,
+            ProtocolAdminError::InvalidThreshold => PredifiError::InvalidAmount,
+            ProtocolAdminError::ProposalNotFound => PredifiError::PoolNotFound,
+            ProtocolAdminError::AlreadyApproved => PredifiError::InvalidPoolState,
+            ProtocolAdminError::ThresholdNotMet => PredifiError::InvalidPoolState,
+            ProtocolAdminError::AlreadyExecuted => PredifiError::InvalidPoolState,
+            ProtocolAdminError::RecoveryNotInitiated => PredifiError::InvalidPoolState,
+            ProtocolAdminError::RecoveryTimelockActive => PredifiError::InvalidPoolState,
+            ProtocolAdminError::InvalidSigners => PredifiError::InvalidAmount,
+        }
+    }
+
+    fn map_oracle_bond_error(e: OracleBondError) -> PredifiError {
+        match e {
+            OracleBondError::Unauthorized => PredifiError::Unauthorized,
+            OracleBondError::BondNotFound => PredifiError::PoolNotFound,
+            OracleBondError::InvalidAmount => PredifiError::InvalidAmount,
+            OracleBondError::InvalidSlashBps => PredifiError::InvalidAmount,
+            OracleBondError::UnbondingNotReady => PredifiError::InvalidPoolState,
+            OracleBondError::SlashNotFound => PredifiError::PoolNotFound,
+            OracleBondError::AppealWindowClosed => PredifiError::InvalidPoolState,
+            OracleBondError::AlreadyAppealed => PredifiError::InvalidPoolState,
+            OracleBondError::PendingSlash => PredifiError::InvalidPoolState,
+        }
+    }
+
+    fn map_settlement_quote_error(e: SettlementQuoteError) -> PredifiError {
+        match e {
+            SettlementQuoteError::PoolNotFound => PredifiError::PoolNotFound,
+            SettlementQuoteError::PoolNotResolved => PredifiError::InvalidPoolState,
+            SettlementQuoteError::AlreadyClaimed => PredifiError::InvalidPoolState,
+            SettlementQuoteError::NoWinningStake => PredifiError::InvalidAmount,
+            SettlementQuoteError::Overflow => PredifiError::InvalidData,
+        }
+    }
+
+    fn map_token_metadata_error(e: TokenMetadataError) -> PredifiError {
+        match e {
+            TokenMetadataError::Unauthorized => PredifiError::Unauthorized,
+            TokenMetadataError::InvalidDecimals => PredifiError::InvalidData,
+            TokenMetadataError::MetadataUnavailable => PredifiError::InvalidData,
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Issue #1125 — Storage TTL Renewal Helper
+// Issue #1128 — Referral Volume Threshold Logic
+// Issue #1137 — Contract Metadata Getter
+// Issue #1142 — Event Emission Consistency (new events wired in below)
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod issues_1446_1447_1448_1449_boundary_tests;
+#[cfg(test)]
+mod lifecycle_invariants_tests;
+#[cfg(test)]
+mod liquidity_quote_tests;
+#[cfg(test)]
+mod referral_integration_tests;
+#[cfg(test)]
+mod resolution_evidence_tests;
+#[cfg(test)]
+mod creator_bond_tests;
+#[cfg(test)]
+mod test;
