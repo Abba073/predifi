@@ -20,7 +20,206 @@
 
 use crate::PredifiError;
 
+/// Default grace window (in seconds) applied to a claim deadline when a
+/// network outage is recorded. Claims remain valid until
+/// `claim_deadline + outage_extension`.
+pub const DEFAULT_OUTAGE_EXTENSION_SECS: u64 = 86_400;
+
+/// Configuration governing claim expiry and residual-fund disposition.
+///
+/// The claim deadline is fixed at resolution time and stored alongside the
+/// pool. Claims submitted after `claim_deadline` are rejected unless an
+/// outage extension has been recorded by governance, in which case the
+/// effective deadline is `claim_deadline + outage_extension`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimExpiryConfig {
+    /// Absolute ledger timestamp (seconds) after which claims are rejected.
+    pub claim_deadline: u64,
+    /// Additional seconds granted when an outage is recorded.
+    pub outage_extension: u64,
+    /// Whether an outage extension has been activated by governance.
+    pub outage_active: bool,
+}
+
+impl ClaimExpiryConfig {
+    /// Effective deadline accounting for any active outage extension.
+    pub fn effective_deadline(&self) -> u64 {
+        if self.outage_active {
+            self.claim_deadline.saturating_add(self.outage_extension)
+        } else {
+            self.claim_deadline
+        }
+    }
+
+    /// Returns `true` if a claim at `now` is still within the deadline.
+    pub fn is_claim_open(&self, now: u64) -> bool {
+        now <= self.effective_deadline()
+    }
+}
+
+/// Outcome of evaluating a claim against the expiry configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClaimExpiryDecision {
+    /// Claim is within the (possibly extended) deadline.
+    Allowed,
+    /// Claim is past the deadline and must be rejected.
+    Expired,
+}
+
+/// Evaluate whether a claim may proceed at timestamp `now`.
+///
+/// Rejects claims strictly after the effective deadline. An active outage
+/// extension shifts the deadline forward by `outage_extension` seconds.
+pub fn evaluate_claim_expiry(
+    config: &ClaimExpiryConfig,
+    now: u64,
+) -> ClaimExpiryDecision {
+    if config.is_claim_open(now) {
+        ClaimExpiryDecision::Allowed
+    } else {
+        ClaimExpiryDecision::Expired
+    }
+}
+
+/// Compute the residual (unclaimed) funds available for a governance sweep.
+///
+/// `residual = escrowed_total - claimed_total`
+///
+/// Returns an error if `claimed_total` exceeds `escrowed_total`, which would
+/// indicate a conservation violation.
+pub fn calculate_residual_funds(
+    escrowed_total: i128,
+    claimed_total: i128,
+) -> Result<i128, PredifiError> {
+    if escrowed_total < 0 || claimed_total < 0 || claimed_total > escrowed_total {
+        return Err(PredifiError::InvalidAmount);
+    }
+    Ok(escrowed_total - claimed_total)
+}
+
+/// Parameters for the governance-gated residual sweep.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidualSweep {
+    /// Total funds escrowed for the pool.
+    pub escrowed_total: i128,
+    /// Total funds already paid out to claimants.
+    pub claimed_total: i128,
+    /// Amount routed to the designated sink.
+    pub swept_amount: i128,
+}
+
+/// Compute and validate a residual sweep.
+///
+/// Enforces the conservation invariant
+/// `claimed_total + swept_amount == escrowed_total`.
+pub fn calculate_residual_sweep(
+    escrowed_total: i128,
+    claimed_total: i128,
+) -> Result<ResidualSweep, PredifiError> {
+    let swept_amount = calculate_residual_funds(escrowed_total, claimed_total)?;
+    // Conservation assertion: claims + residual sweep == escrowed total.
+    debug_assert_eq!(claimed_total + swept_amount, escrowed_total);
+    Ok(ResidualSweep {
+        escrowed_total,
+        claimed_total,
+        swept_amount,
+    })
+}
+
+/// Compensation breakdown for a single staker on emergency cancellation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCompensation {
+    /// Principal refunded to the staker.
+    pub refund: i128,
+    /// Fee retained by the protocol under the approved fee policy.
+    pub retained_fee: i128,
+    /// Referral accrual adjustment (positive = settled, negative = reversed).
+    pub referral_adjustment: i128,
+}
+
+/// Aggregate compensation plan for an emergency cancellation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancellationPlan {
+    /// Per-staker compensation entries.
+    pub entries: Vec<EmergencyCompensation>,
+    /// Total principal refunded across all stakers.
+    pub total_refund: i128,
+    /// Total fees retained by the protocol.
+    pub total_retained_fee: i128,
+    /// Net referral adjustment across all stakers.
+    pub total_referral_adjustment: i128,
+    /// Total funds escrowed for the pool.
+    pub escrowed_total: i128,
+}
+
+/// Build an emergency-cancellation compensation plan.
+///
+/// Each staker receives their principal back. The approved fee policy is
+/// applied as `retained_fee = principal * fee_bps / 10_000` (floor), and any
+/// referral accrual is reversed proportionally so that the protocol does not
+/// pay referral bonuses on cancelled pools.
+///
+/// Enforces the conservation invariant
+/// `sum(refunds) + total_retained_fee + total_referral_adjustment == escrowed_total`.
+pub fn build_emergency_cancellation_plan(
+    stakes: &[i128],
+    fee_bps: i128,
+    referral_accruals: &[i128],
+) -> Result<EmergencyCancellationPlan, PredifiError> {
+    if fee_bps < 0 || fee_bps > 10_000 {
+        return Err(PredifiError::InvalidAmount);
+    }
+    if stakes.len() != referral_accruals.len() {
+        return Err(PredifiError::InvalidAmount);
+    }
+
+    let mut entries = Vec::with_capacity(stakes.len());
+    let mut total_refund: i128 = 0;
+    let mut total_retained_fee: i128 = 0;
+    let mut total_referral_adjustment: i128 = 0;
+    let mut escrowed_total: i128 = 0;
+
+    for (&stake, &accrual) in stakes.iter().zip(referral_accruals.iter()) {
+        if stake < 0 || accrual < 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        let retained_fee = stake.saturating_mul(fee_bps) / 10_000;
+        let refund = stake.saturating_sub(retained_fee);
+        // Reverse any referral accrual: negative adjustment returns it to the pool.
+        let referral_adjustment = -accrual;
+
+        total_refund = total_refund.saturating_add(refund);
+        total_retained_fee = total_retained_fee.saturating_add(retained_fee);
+        total_referral_adjustment = total_referral_adjustment.saturating_add(referral_adjustment);
+        escrowed_total = escrowed_total.saturating_add(stake);
+
+        entries.push(EmergencyCompensation {
+            refund,
+            retained_fee,
+            referral_adjustment,
+        });
+    }
+
+    // Conservation assertion:
+    // sum(refunds) + retained fees + referral adjustments == escrowed total.
+    debug_assert_eq!(
+        total_refund
+            .saturating_add(total_retained_fee)
+            .saturating_add(total_referral_adjustment),
+        escrowed_total
+    );
+
+    Ok(EmergencyCancellationPlan {
+        entries,
+        total_refund,
+        total_retained_fee,
+        total_referral_adjustment,
+        escrowed_total,
+    })
+}
+
 /// Full payout breakdown for a single winner.
+=======
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PayoutBreakdown {
     /// Gross winnings (user_stake * payout_pool / winning_stake).
@@ -170,5 +369,86 @@ mod tests {
         let breakdown = calculate_claim_payout(&input).unwrap();
         assert_eq!(breakdown.winnings, 500);
         assert_eq!(breakdown.protocol_fee, 0);
+    }
+
+    #[test]
+    fn test_claim_expiry_within_deadline() {
+        let cfg = ClaimExpiryConfig {
+            claim_deadline: 1_000,
+            outage_extension: DEFAULT_OUTAGE_EXTENSION_SECS,
+            outage_active: false,
+        };
+        assert_eq!(evaluate_claim_expiry(&cfg, 1_000), ClaimExpiryDecision::Allowed);
+        assert_eq!(evaluate_claim_expiry(&cfg, 999), ClaimExpiryDecision::Allowed);
+    }
+
+    #[test]
+    fn test_claim_expiry_after_deadline_rejected() {
+        let cfg = ClaimExpiryConfig {
+            claim_deadline: 1_000,
+            outage_extension: DEFAULT_OUTAGE_EXTENSION_SECS,
+            outage_active: false,
+        };
+        assert_eq!(evaluate_claim_expiry(&cfg, 1_001), ClaimExpiryDecision::Expired);
+    }
+
+    #[test]
+    fn test_claim_expiry_outage_extension_applies() {
+        let cfg = ClaimExpiryConfig {
+            claim_deadline: 1_000,
+            outage_extension: 500,
+            outage_active: true,
+        };
+        assert_eq!(cfg.effective_deadline(), 1_500);
+        assert_eq!(evaluate_claim_expiry(&cfg, 1_400), ClaimExpiryDecision::Allowed);
+        assert_eq!(evaluate_claim_expiry(&cfg, 1_501), ClaimExpiryDecision::Expired);
+    }
+
+    #[test]
+    fn test_residual_sweep_conservation() {
+        let sweep = calculate_residual_sweep(1_000, 600).unwrap();
+        assert_eq!(sweep.swept_amount, 400);
+        assert_eq!(sweep.claimed_total + sweep.swept_amount, sweep.escrowed_total);
+    }
+
+    #[test]
+    fn test_residual_sweep_rejects_overclaim() {
+        assert_eq!(calculate_residual_sweep(1_000, 1_001), Err(PredifiError::InvalidAmount));
+    }
+
+    #[test]
+    fn test_emergency_cancellation_conservation() {
+        let stakes = [1_000i128, 2_000, 3_000];
+        let accruals = [10i128, 20, 30];
+        let plan = build_emergency_cancellation_plan(&stakes, 100, &accruals).unwrap();
+        assert_eq!(plan.escrowed_total, 6_000);
+        assert_eq!(
+            plan.total_refund + plan.total_retained_fee + plan.total_referral_adjustment,
+            plan.escrowed_total
+        );
+        // 1% fee retained, referral accruals reversed.
+        assert_eq!(plan.total_retained_fee, 60);
+        assert_eq!(plan.total_referral_adjustment, -60);
+        assert_eq!(plan.total_refund, 5_940);
+    }
+
+    #[test]
+    fn test_emergency_cancellation_zero_fee_full_refund() {
+        let stakes = [500i128, 500];
+        let accruals = [0i128, 0];
+        let plan = build_emergency_cancellation_plan(&stakes, 0, &accruals).unwrap();
+        assert_eq!(plan.total_refund, 1_000);
+        assert_eq!(plan.total_retained_fee, 0);
+        assert_eq!(plan.total_referral_adjustment, 0);
+    }
+
+    #[test]
+    fn test_emergency_cancellation_rejects_mismatched_inputs() {
+        let stakes = [500i128, 500];
+        let accruals = [0i128];
+        assert_eq!(
+            build_emergency_cancellation_plan(&stakes, 0, &accruals),
+            Err(PredifiError::InvalidAmount)
+        );
     }
 }

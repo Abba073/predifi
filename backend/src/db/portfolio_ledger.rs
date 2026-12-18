@@ -179,6 +179,353 @@ pub async fn record_claim_simulation_failure(
 }
 
 // ---------------------------------------------------------------------------
+// Claim expiry & unclaimed-funds disposition (#410)
+// ---------------------------------------------------------------------------
+
+/// Governance-approved disposition for funds left unclaimed after the claim
+/// deadline (plus any outage extensions) has elapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnclaimedFundsDisposition {
+    /// Return residual funds to the pool's liquidity providers.
+    ReturnToPool,
+    /// Transfer residual funds to the protocol treasury.
+    Treasury,
+    /// Burn residual funds permanently.
+    Burn,
+}
+
+impl UnclaimedFundsDisposition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnclaimedFundsDisposition::ReturnToPool => "return_to_pool",
+            UnclaimedFundsDisposition::Treasury => "treasury",
+            UnclaimedFundsDisposition::Burn => "burn",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "return_to_pool" => Some(UnclaimedFundsDisposition::ReturnToPool),
+            "treasury" => Some(UnclaimedFundsDisposition::Treasury),
+            "burn" => Some(UnclaimedFundsDisposition::Burn),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ClaimDeadlineState {
+    pub claim_id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub outcome: Option<String>,
+    pub estimated_amount: i64,
+    pub status: String,
+    /// Base claim deadline (UTC). `None` when the market has no deadline set.
+    pub claim_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    /// Total outage extension applied to the deadline, in seconds.
+    pub extension_seconds: i64,
+    /// Effective deadline = `claim_deadline + extension_seconds`.
+    pub effective_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    /// Governance-approved disposition once the effective deadline passes.
+    pub disposition: Option<String>,
+    /// Whether the claim is past its effective deadline and still unclaimed.
+    pub expired: bool,
+}
+
+/// Return the claim deadline state for a claim, including outage extensions
+/// and whether the claim has expired.
+pub async fn get_claim_deadline_state(
+    pool: &PgPool,
+    claim_id: Uuid,
+) -> Result<Option<ClaimDeadlineState>, sqlx::Error> {
+    #[derive(FromRow)]
+    struct Row {
+        claim_id: Uuid,
+        pool_id: Uuid,
+        market_id: Option<Uuid>,
+        outcome: Option<String>,
+        estimated_amount: i64,
+        status: String,
+        claim_deadline: Option<chrono::DateTime<chrono::Utc>>,
+        extension_seconds: Option<i64>,
+        disposition: Option<String>,
+    }
+
+    let row = sqlx::query_as::<_, Row>(
+        r#"
+        SELECT
+            c.id AS claim_id,
+            c.pool_id AS pool_id,
+            c.market_id AS market_id,
+            c.outcome AS outcome,
+            c.estimated_amount AS estimated_amount,
+            c.status AS status,
+            c.claim_deadline AS claim_deadline,
+            COALESCE(c.extension_seconds, 0) AS extension_seconds,
+            c.unclaimed_disposition AS disposition
+        FROM portfolio_claims c
+        WHERE c.id = $1
+        "#,
+    )
+    .bind(claim_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let extension_seconds = row.extension_seconds.unwrap_or(0);
+    let effective_deadline = row
+        .claim_deadline
+        .map(|d| d + chrono::Duration::seconds(extension_seconds));
+    let now = chrono::Utc::now();
+    let expired = matches!(effective_deadline, Some(d) if d <= now)
+        && !matches!(row.status.as_str(), "complete" | "swept");
+
+    Ok(Some(ClaimDeadlineState {
+        claim_id: row.claim_id,
+        pool_id: row.pool_id,
+        market_id: row.market_id,
+        outcome: row.outcome,
+        estimated_amount: row.estimated_amount,
+        status: row.status,
+        claim_deadline: row.claim_deadline,
+        extension_seconds,
+        effective_deadline,
+        disposition: row.disposition,
+        expired,
+    }))
+}
+
+/// Extend a claim deadline to cover an outage window. Extensions are additive
+/// and idempotent per `extension_id` so repeated outage reports never
+/// double-extend the deadline.
+pub async fn extend_claim_deadline(
+    pool: &PgPool,
+    claim_id: Uuid,
+    extension_seconds: i64,
+    extension_id: &str,
+    reason: &str,
+) -> Result<Option<ClaimDeadlineState>, sqlx::Error> {
+    if extension_seconds <= 0 {
+        return get_claim_deadline_state(pool, claim_id).await;
+    }
+
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO portfolio_claim_deadline_extensions
+            (id, claim_id, extension_seconds, extension_id, reason, created_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
+        ON CONFLICT (extension_id) DO NOTHING
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(claim_id)
+    .bind(extension_seconds)
+    .bind(extension_id)
+    .bind(reason)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    if inserted > 0 {
+        sqlx::query(
+            r#"
+            UPDATE portfolio_claims
+            SET extension_seconds = COALESCE(extension_seconds, 0) + $2,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status <> 'complete'
+            "#,
+        )
+        .bind(claim_id)
+        .bind(extension_seconds)
+        .execute(pool)
+        .await?;
+    }
+
+    get_claim_deadline_state(pool, claim_id).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ResidualSweepEntry {
+    pub id: Uuid,
+    pub claim_id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub outcome: Option<String>,
+    pub amount: i64,
+    pub disposition: String,
+    pub sweep_tx: Option<String>,
+    pub source_event_id: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Record the disposition of residual unclaimed funds after the effective
+/// claim deadline has elapsed.
+///
+/// Keyed on `source_event_id` with `ON CONFLICT DO NOTHING` so retries never
+/// double-sweep. The caller must supply a governance-approved disposition and
+/// a conservation proof (swept amount + claimed payouts == escrowed total).
+pub async fn record_residual_sweep(
+    pool: &PgPool,
+    claim_id: Uuid,
+    pool_id: Uuid,
+    market_id: Option<Uuid>,
+    outcome: Option<&str>,
+    amount: i64,
+    disposition: UnclaimedFundsDisposition,
+    sweep_tx: Option<&str>,
+    source_event_id: &str,
+) -> Result<Option<ResidualSweepEntry>, sqlx::Error> {
+    if amount <= 0 {
+        return Ok(None);
+    }
+
+    let inserted = sqlx::query_as::<_, ResidualSweepEntry>(
+        r#"
+        INSERT INTO portfolio_residual_sweeps
+            (id, claim_id, pool_id, market_id, outcome, amount, disposition, sweep_tx, source_event_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+        ON CONFLICT (source_event_id) DO NOTHING
+        RETURNING id, claim_id, pool_id, market_id, outcome, amount, disposition, sweep_tx, source_event_id, created_at
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(claim_id)
+    .bind(pool_id)
+    .bind(market_id)
+    .bind(outcome)
+    .bind(amount)
+    .bind(disposition.as_str())
+    .bind(sweep_tx)
+    .bind(source_event_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if inserted.is_some() {
+        sqlx::query(
+            r#"
+            UPDATE portfolio_claims
+            SET status = 'swept',
+                unclaimed_disposition = $2,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status <> 'complete'
+            "#,
+        )
+        .bind(claim_id)
+        .bind(disposition.as_str())
+        .execute(pool)
+        .await?;
+    }
+
+    Ok(inserted)
+}
+
+// ---------------------------------------------------------------------------
+// Emergency cancellation compensation (#414)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct EmergencyCancellationCompensation {
+    pub id: Uuid,
+    pub pool_id: Uuid,
+    pub market_id: Option<Uuid>,
+    pub wallet: String,
+    pub outcome: Option<String>,
+    /// Principal refunded to the participant.
+    pub refund_amount: i64,
+    /// Fees returned to the participant (protocol/creator fees are not retained
+    /// on emergency cancellation).
+    pub fee_refund_amount: i64,
+    /// Referral share returned to the referrer, if any.
+    pub referral_refund_amount: i64,
+    /// Total credited to the participant (refund + fee + referral).
+    pub total_credit: i64,
+    pub cancel_tx: Option<String>,
+    pub source_event_id: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Record a single participant's compensation for an emergency cancellation.
+///
+/// Conservation invariant: for every emergency cancellation, the sum of
+/// `total_credit` across all participants plus any residual must equal the
+/// escrowed total for the market. Keyed on `source_event_id` with
+/// `ON CONFLICT DO NOTHING` so retries never double-credit.
+pub async fn record_emergency_cancellation_compensation(
+    pool: &PgPool,
+    pool_id: Uuid,
+    market_id: Option<Uuid>,
+    wallet: &str,
+    outcome: Option<&str>,
+    refund_amount: i64,
+    fee_refund_amount: i64,
+    referral_refund_amount: i64,
+    cancel_tx: Option<&str>,
+    source_event_id: &str,
+) -> Result<Option<EmergencyCancellationCompensation>, sqlx::Error> {
+    let total_credit = refund_amount + fee_refund_amount + referral_refund_amount;
+    if total_credit < 0 {
+        return Ok(None);
+    }
+
+    let inserted = sqlx::query_as::<_, EmergencyCancellationCompensation>(
+        r#"
+        INSERT INTO portfolio_emergency_cancellation_compensations
+            (id, pool_id, market_id, wallet, outcome, refund_amount, fee_refund_amount,
+             referral_refund_amount, total_credit, cancel_tx, source_event_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+        ON CONFLICT (source_event_id) DO NOTHING
+        RETURNING id, pool_id, market_id, wallet, outcome, refund_amount, fee_refund_amount,
+                  referral_refund_amount, total_credit, cancel_tx, source_event_id, created_at
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(pool_id)
+    .bind(market_id)
+    .bind(wallet)
+    .bind(outcome)
+    .bind(refund_amount)
+    .bind(fee_refund_amount)
+    .bind(referral_refund_amount)
+    .bind(total_credit)
+    .bind(cancel_tx)
+    .bind(source_event_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(inserted)
+}
+
+/// Sum of all compensation credits recorded for a market's emergency
+/// cancellation, used to prove atomic escrow conservation.
+pub async fn sum_emergency_cancellation_compensation(
+    pool: &PgPool,
+    pool_id: Uuid,
+    market_id: Option<Uuid>,
+) -> Result<i64, sqlx::Error> {
+    let total: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(SUM(total_credit), 0)::BIGINT
+        FROM portfolio_emergency_cancellation_compensations
+        WHERE pool_id = $1
+          AND ($2::uuid IS NULL OR market_id = $2)
+        "#,
+    )
+    .bind(pool_id)
+    .bind(market_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(total.unwrap_or(0))
+}
+
+// ---------------------------------------------------------------------------
 // Claim reconciliation (#263)
 // ---------------------------------------------------------------------------
 

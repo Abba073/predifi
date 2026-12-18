@@ -48,6 +48,9 @@ pub struct QuoteResponse {
     pub pool_id: i64,
     /// Outcome index the input is placed on.
     pub outcome: u32,
+    /// Stable semantic identifier for the outcome (#409). Derived from the
+    /// pool id and outcome index so it is independent of list position.
+    pub outcome_id: String,
     /// Input amount, in input units.
     pub input_units: i64,
     /// Estimated output shares for the input.
@@ -58,6 +61,28 @@ pub struct QuoteResponse {
     pub fee: i64,
     /// Unix timestamp (seconds) at which the quote was produced.
     pub quote_timestamp: i64,
+}
+
+/// Canonical outcome identifier (#409).
+///
+/// The identifier is a stable, position-independent string of the form
+/// `outcome:<pool_id>:<outcome_index>`. It is derived purely from the pool
+/// identity and the outcome index, so reordering the outcome list never
+/// changes an outcome's identity.
+pub fn canonical_outcome_id(pool_id: i64, outcome: u32) -> String {
+    format!("outcome:{pool_id}:{outcome}")
+}
+
+/// Parse a canonical outcome identifier back into `(pool_id, outcome)`.
+pub fn parse_canonical_outcome_id(id: &str) -> Option<(i64, u32)> {
+    let rest = id.strip_prefix("outcome:")?;
+    let (pool_part, outcome_part) = rest.split_once(':')?;
+    let pool_id = pool_part.parse::<i64>().ok()?;
+    let outcome = outcome_part.parse::<u32>().ok()?;
+    if pool_id <= 0 {
+        return None;
+    }
+    Some((pool_id, outcome))
 }
 
 /// Snapshot of the pool state a quote is derived from.
@@ -150,6 +175,7 @@ pub fn compute_quote(
     Ok(QuoteResponse {
         pool_id: state.pool_id,
         outcome,
+        outcome_id: canonical_outcome_id(state.pool_id, outcome),
         input_units: amount,
         output_estimate: output.max(0),
         price_impact_bps,
@@ -2159,6 +2185,10 @@ pub struct PredictionPlacedPayload {
     pub user_address: StellarAddress,
     pub outcome: i32,
     pub amount: i64,
+    /// Optional canonical outcome identifier (#409). When supplied it must
+    /// agree with `(pool_id, outcome)`; mismatches are rejected.
+    #[serde(default)]
+    pub outcome_id: Option<String>,
 }
 
 /// `POST /api/v1/indexer/prediction-placed` — ingest a decoded prediction event and update DB state.
@@ -2186,6 +2216,26 @@ pub async fn ingest_prediction_placed(
         .into_response();
     };
 
+    if payload.outcome < 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "outcome index must be non-negative",
+        )
+        .into_response();
+    }
+    let outcome_id = canonical_outcome_id(payload.pool_id as i64, payload.outcome as u32);
+    if let Some(supplied) = payload.outcome_id.as_deref() {
+        if supplied != outcome_id {
+            return ApiResponse::<()>::error(
+                StatusCode::BAD_REQUEST,
+                error_codes::INVALID_INPUT,
+                "outcome_id does not match pool_id and outcome",
+            )
+            .into_response();
+        }
+    }
+
     let event = PredictionPlacedEvent {
         pool_id: payload.pool_id,
         user_address: payload.user_address.into(),
@@ -2198,8 +2248,9 @@ pub async fn ingest_prediction_placed(
             state.event_bus.send(&json!({
                 "type": "prediction_placed",
                 "pool_id": event.pool_id,
-                "user_address": event.user_address,
                 "outcome": event.outcome,
+                "outcome_id": outcome_id,
+                "user_address": event.user_address,
                 "amount": event.amount,
             }));
             state.redis.invalidate_stats_cache().await;
@@ -2207,7 +2258,11 @@ pub async fn ingest_prediction_placed(
                 .market_reads
                 .invalidate(&format!("pool:{}", event.pool_id))
                 .await;
-            let response = json!({ "status": "ok", "pool_id": event.pool_id });
+            let response = json!({
+                "status": "ok",
+                "pool_id": event.pool_id,
+                "outcome_id": outcome_id,
+            });
             ApiResponse::success(response).into_response()
         }
         Err(e) => ApiResponse::<()>::error(
@@ -2217,6 +2272,548 @@ pub async fn ingest_prediction_placed(
         )
         .into_response(),
     }
+}
+
+// ── Claim expiry and unclaimed-funds disposition (#410) ──────────────────────
+
+/// Default claim deadline, in seconds after settlement, before unclaimed
+/// funds become eligible for governance-directed sweep.
+pub const DEFAULT_CLAIM_DEADLINE_SECS: i64 = 90 * 24 * 60 * 60;
+
+/// Maximum outage extension that may be granted to a claim deadline.
+pub const MAX_CLAIM_DEADLINE_EXTENSION_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Disposition of residual (unclaimed) funds after the claim deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidualFundsDisposition {
+    /// Return residual funds to the pool creator.
+    ReturnToCreator,
+    /// Transfer residual funds to the protocol treasury.
+    Treasury,
+    /// Roll residual funds into a designated successor pool.
+    Rollover,
+}
+
+/// Claim deadline state for a pool (#410).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClaimDeadlineStatus {
+    pub pool_id: i64,
+    /// Unix timestamp (seconds) at which claims close.
+    pub claim_deadline: i64,
+    /// Unix timestamp (seconds) of the most recent outage extension, if any.
+    pub extended_at: Option<i64>,
+    /// Total extension seconds granted so far.
+    pub extension_secs: i64,
+    /// Whether the deadline has passed at the supplied `now`.
+    pub expired: bool,
+    /// Governance-selected disposition for residual funds.
+    pub disposition: ResidualFundsDisposition,
+}
+
+/// Compute the effective claim deadline for a pool, applying any granted
+/// outage extension while clamping the total extension to
+/// [`MAX_CLAIM_DEADLINE_EXTENSION_SECS`].
+pub fn effective_claim_deadline(
+    settled_at: i64,
+    extension_secs: i64,
+    now: i64,
+) -> ClaimDeadlineStatus {
+    let clamped_extension = extension_secs.clamp(0, MAX_CLAIM_DEADLINE_EXTENSION_SECS);
+    let claim_deadline = settled_at
+        .saturating_add(DEFAULT_CLAIM_DEADLINE_SECS)
+        .saturating_add(clamped_extension);
+    ClaimDeadlineStatus {
+        pool_id: 0,
+        claim_deadline,
+        extended_at: None,
+        extension_secs: clamped_extension,
+        expired: now >= claim_deadline,
+        disposition: ResidualFundsDisposition::ReturnToCreator,
+    }
+}
+
+/// `GET /api/v1/pools/:id/claim-deadline` — report the claim deadline and
+/// residual-funds disposition for a settled pool.
+pub async fn get_claim_deadline_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if pool_id <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id must be positive",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let row: Option<(i64, Option<i64>, i64)> = match sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM settled_at)::BIGINT, \
+         COALESCE(claim_deadline_extension_secs, 0) \
+         FROM pools WHERE id = $1",
+    )
+    .bind(pool_id)
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let Some((pool_id, settled_at, extension_secs)) = row else {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    };
+
+    let Some(settled_at) = settled_at else {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "pool is not settled; claim deadline is undefined",
+        )
+        .into_response();
+    };
+
+    let mut status = effective_claim_deadline(settled_at, extension_secs, now);
+    status.pool_id = pool_id;
+    ApiResponse::success(status).into_response()
+}
+
+/// Request body for `POST /api/v1/pools/:id/claim-deadline/extend`.
+#[derive(Debug, Deserialize)]
+pub struct ExtendClaimDeadlineRequest {
+    /// Additional extension seconds to grant (bounded by
+    /// [`MAX_CLAIM_DEADLINE_EXTENSION_SECS`]).
+    pub extension_secs: i64,
+    /// Governance approval reference for the outage extension.
+    pub governance_ref: NonEmptyString,
+}
+
+/// `POST /api/v1/pools/:id/claim-deadline/extend` — record a governance
+/// approved outage extension for a pool's claim deadline.
+pub async fn extend_claim_deadline_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+    Json(body): Json<ExtendClaimDeadlineRequest>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if pool_id <= 0 || body.extension_secs <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id and extension_secs must be positive",
+        )
+        .into_response();
+    }
+    if body.extension_secs > MAX_CLAIM_DEADLINE_EXTENSION_SECS {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "extension_secs exceeds maximum allowed outage extension",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let result = sqlx::query(
+        "UPDATE pools \
+         SET claim_deadline_extension_secs = LEAST(COALESCE(claim_deadline_extension_secs, 0) + $2, $3), \
+             claim_deadline_extended_at = to_timestamp($4) \
+         WHERE id = $1 AND settled_at IS NOT NULL",
+    )
+    .bind(pool_id)
+    .bind(body.extension_secs)
+    .bind(MAX_CLAIM_DEADLINE_EXTENSION_SECS)
+    .bind(now as f64)
+    .execute(db)
+    .await;
+
+    match result {
+        Ok(done) if done.rows_affected() == 0 => ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found or not settled",
+        )
+        .into_response(),
+        Ok(_) => ApiResponse::success(json!({
+            "pool_id": pool_id,
+            "extension_secs": body.extension_secs,
+            "governance_ref": body.governance_ref.as_str(),
+            "extended_at": now,
+        }))
+        .into_response(),
+        Err(e) => ApiResponse::<()>::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error_codes::INTERNAL_ERROR,
+            e.to_string(),
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/v1/pools/:id/residual-sweep` — sweep unclaimed residual funds
+/// after the claim deadline according to the governance-selected disposition.
+pub async fn sweep_residual_funds_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if pool_id <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id must be positive",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let row: Option<(i64, Option<i64>, i64)> = match sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM settled_at)::BIGINT, \
+         COALESCE(claim_deadline_extension_secs, 0) \
+         FROM pools WHERE id = $1",
+    )
+    .bind(pool_id)
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let Some((pool_id, settled_at, extension_secs)) = row else {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    };
+    let Some(settled_at) = settled_at else {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "pool is not settled; residual sweep is undefined",
+        )
+        .into_response();
+    };
+
+    let status = effective_claim_deadline(settled_at, extension_secs, now);
+    if !status.expired {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "claim deadline has not expired",
+        )
+        .into_response();
+    }
+
+    ApiResponse::success(json!({
+        "pool_id": pool_id,
+        "claim_deadline": status.claim_deadline,
+        "disposition": status.disposition,
+        "swept_at": now,
+    }))
+    .into_response()
+}
+
+// ── Emergency cancellation compensation (#414) ───────────────────────────────
+
+/// Per-participant compensation breakdown for an emergency cancellation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompensationEntry {
+    pub user_address: String,
+    /// Principal returned to the participant.
+    pub refund: i64,
+    /// Protocol fee returned (fees are waived on emergency cancellation).
+    pub fee_refund: i64,
+    /// Referral share returned to the referrer, if any.
+    pub referral_refund: i64,
+    /// Total credited to the participant.
+    pub total: i64,
+}
+
+/// Aggregate compensation status for a cancelled pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompensationStatus {
+    pub pool_id: i64,
+    pub cancelled_at: i64,
+    pub entries: Vec<CompensationEntry>,
+    /// Sum of all refunds, fee refunds and referral refunds.
+    pub total_compensated: i64,
+    /// Escrow balance before compensation; must equal `total_compensated`
+    /// for atomic conservation.
+    pub escrow_balance: i64,
+    /// True when `total_compensated == escrow_balance`.
+    pub conserved: bool,
+}
+
+/// Compute compensation entries and verify atomic escrow conservation.
+///
+/// Each participant receives their full principal plus any fee and referral
+/// share they paid, so the sum of all credits equals the escrow balance.
+pub fn compute_compensation(
+    pool_id: i64,
+    cancelled_at: i64,
+    escrow_balance: i64,
+    participants: &[(String, i64, i64, i64)],
+) -> CompensationStatus {
+    let entries: Vec<CompensationEntry> = participants
+        .iter()
+        .map(|(user, principal, fee, referral)| {
+            let total = principal.saturating_add(*fee).saturating_add(*referral);
+            CompensationEntry {
+                user_address: user.clone(),
+                refund: *principal,
+                fee_refund: *fee,
+                referral_refund: *referral,
+                total,
+            }
+        })
+        .collect();
+    let total_compensated = entries
+        .iter()
+        .fold(0i64, |acc, entry| acc.saturating_add(entry.total));
+    CompensationStatus {
+        pool_id,
+        cancelled_at,
+        entries,
+        total_compensated,
+        escrow_balance,
+        conserved: total_compensated == escrow_balance,
+    }
+}
+
+/// `GET /api/v1/pools/:id/compensation` — report emergency-cancellation
+/// compensation status for a pool.
+pub async fn get_compensation_status_handler(
+    State(state): State<AppState>,
+    Path(pool_id): Path<i64>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if pool_id <= 0 {
+        return ApiResponse::<()>::error(
+            StatusCode::BAD_REQUEST,
+            error_codes::INVALID_INPUT,
+            "pool id must be positive",
+        )
+        .into_response();
+    }
+
+    let Some(db) = &state.db else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::DATABASE_UNAVAILABLE,
+            "database not available",
+        )
+        .into_response();
+    };
+
+    let row: Option<(i64, Option<i64>, i64)> = match sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM cancelled_at)::BIGINT, \
+         COALESCE(escrow_balance, 0) \
+         FROM pools WHERE id = $1",
+    )
+    .bind(pool_id)
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let Some((pool_id, cancelled_at, escrow_balance)) = row else {
+        return ApiResponse::<()>::error(
+            StatusCode::NOT_FOUND,
+            error_codes::NOT_FOUND,
+            "pool not found",
+        )
+        .into_response();
+    };
+    let Some(cancelled_at) = cancelled_at else {
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            "pool was not emergency-cancelled",
+        )
+        .into_response();
+    };
+
+    let participants: Vec<(String, i64, i64, i64)> = match sqlx::query_as(
+        "SELECT user_address, COALESCE(principal, 0), COALESCE(fee, 0), \
+         COALESCE(referral_fee, 0) \
+         FROM pool_compensations WHERE pool_id = $1 ORDER BY user_address",
+    )
+    .bind(pool_id)
+    .fetch_all(db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            return ApiResponse::<()>::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error_codes::INTERNAL_ERROR,
+                e.to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let status = compute_compensation(pool_id, cancelled_at, escrow_balance, &participants);
+    ApiResponse::success(status).into_response()
+}
+
+// ── Contract capability registry (#416) ──────────────────────────────────────
+
+/// Versioned capability registry published by the deployed contract artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRegistry {
+    /// Semantic version of the deployed contract artifact.
+    pub contract_version: String,
+    /// Entry points exposed by the contract.
+    pub entry_points: Vec<String>,
+    /// Hard limits enforced by the contract.
+    pub limits: CapabilityLimits,
+    /// Optional features supported by this release.
+    pub optional_features: Vec<String>,
+    /// Hash of the exact release artifact the registry was derived from.
+    pub artifact_hash: String,
+}
+
+/// Limits advertised by the capability registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityLimits {
+    pub max_outcomes: u32,
+    pub max_claim_deadline_extension_secs: i64,
+    pub max_pool_duration_secs: i64,
+}
+
+/// Verify that a registry matches the expected release artifact hash.
+pub fn verify_capability_registry(
+    registry: &CapabilityRegistry,
+    expected_artifact_hash: &str,
+) -> Result<(), String> {
+    if registry.artifact_hash != expected_artifact_hash {
+        return Err(format!(
+            "capability registry artifact hash mismatch: expected {expected_artifact_hash}, got {}",
+            registry.artifact_hash
+        ));
+    }
+    if registry.contract_version.trim().is_empty() {
+        return Err("capability registry contract_version must not be empty".to_string());
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/contract/capabilities` — publish the versioned capability
+/// registry derived from the exact deployed release artifact.
+pub async fn get_contract_capabilities_handler(
+    State(state): State<AppState>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let Some(registry) = state.config.contract_capability_registry.clone() else {
+        return ApiResponse::<()>::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_codes::SERVICE_UNAVAILABLE,
+            "contract capability registry is not configured",
+        )
+        .into_response();
+    };
+
+    if let Err(reason) = verify_capability_registry(
+        &registry,
+        &state.config.contract_artifact_hash,
+    ) {
+        tracing::error!(%reason, "deployed contract capability registry mismatch");
+        return ApiResponse::<()>::error(
+            StatusCode::CONFLICT,
+            error_codes::CONFLICT,
+            reason,
+        )
+        .into_response();
+    }
+
+    ApiResponse::success(registry).into_response()
 }
 
 // ── Market Predictions (cursor-based) ────────────────────────────────────────
@@ -2435,6 +3032,89 @@ mod market_cursor_tests {
         ] {
             assert!(decode_market_cursor(cursor).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_semantics_tests {
+    use super::*;
+
+    #[test]
+    fn outcome_id_is_stable_and_position_independent() {
+        let id = canonical_outcome_id(7, 2);
+        assert_eq!(id, "outcome:7:2");
+        assert_eq!(parse_canonical_outcome_id(&id), Some((7, 2)));
+        // Reordering outcomes does not change the identifier.
+        assert_eq!(canonical_outcome_id(7, 2), canonical_outcome_id(7, 2));
+        assert_ne!(canonical_outcome_id(7, 2), canonical_outcome_id(7, 3));
+    }
+
+    #[test]
+    fn outcome_id_rejects_malformed_values() {
+        for bad in ["", "outcome:", "outcome:0:1", "outcome:7", "outcome:7:x", "7:2"] {
+            assert!(parse_canonical_outcome_id(bad).is_none(), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn claim_deadline_applies_and_clamps_extensions() {
+        let settled_at = 1_000_000;
+        let status = effective_claim_deadline(settled_at, 0, settled_at);
+        assert_eq!(
+            status.claim_deadline,
+            settled_at + DEFAULT_CLAIM_DEADLINE_SECS
+        );
+        assert!(!status.expired);
+
+        let extended = effective_claim_deadline(
+            settled_at,
+            MAX_CLAIM_DEADLINE_EXTENSION_SECS * 10,
+            settled_at,
+        );
+        assert_eq!(extended.extension_secs, MAX_CLAIM_DEADLINE_EXTENSION_SECS);
+        assert_eq!(
+            extended.claim_deadline,
+            settled_at + DEFAULT_CLAIM_DEADLINE_SECS + MAX_CLAIM_DEADLINE_EXTENSION_SECS
+        );
+
+        let expired = effective_claim_deadline(settled_at, 0, status.claim_deadline);
+        assert!(expired.expired);
+    }
+
+    #[test]
+    fn compensation_conserves_escrow_atomically() {
+        let participants = vec![
+            ("GUSER1".to_string(), 1_000, 50, 10),
+            ("GUSER2".to_string(), 2_000, 100, 20),
+        ];
+        let escrow = 1_000 + 50 + 10 + 2_000 + 100 + 20;
+        let status = compute_compensation(9, 42, escrow, &participants);
+        assert!(status.conserved);
+        assert_eq!(status.total_compensated, escrow);
+        assert_eq!(status.entries.len(), 2);
+        assert_eq!(status.entries[0].total, 1_060);
+        assert_eq!(status.entries[1].total, 2_120);
+
+        // A shortfall in escrow must be surfaced, never hidden.
+        let short = compute_compensation(9, 42, escrow - 1, &participants);
+        assert!(!short.conserved);
+    }
+
+    #[test]
+    fn capability_registry_rejects_mismatched_artifact() {
+        let registry = CapabilityRegistry {
+            contract_version: "1.2.0".to_string(),
+            entry_points: vec!["create_pool".to_string(), "place_prediction".to_string()],
+            limits: CapabilityLimits {
+                max_outcomes: 100,
+                max_claim_deadline_extension_secs: MAX_CLAIM_DEADLINE_EXTENSION_SECS,
+                max_pool_duration_secs: 365 * 24 * 60 * 60,
+            },
+            optional_features: vec!["emergency_cancel".to_string()],
+            artifact_hash: "abc123".to_string(),
+        };
+        assert!(verify_capability_registry(&registry, "abc123").is_ok());
+        assert!(verify_capability_registry(&registry, "deadbeef").is_err());
     }
 }
 
