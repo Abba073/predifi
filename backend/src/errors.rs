@@ -68,6 +68,31 @@ impl StepUpRequired {
     }
 }
 
+/// Dependency whose call consumed the remaining request budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlineDependency {
+    Database,
+    Redis,
+    SorobanRpc,
+}
+
+impl DeadlineDependency {
+    /// Stable, client-safe identifier for the dependency.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeadlineDependency::Database => "database",
+            DeadlineDependency::Redis => "redis",
+            DeadlineDependency::SorobanRpc => "soroban_rpc",
+        }
+    }
+}
+
+impl fmt::Display for DeadlineDependency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Centralized application error type for mapping lower-level errors
 /// (like database errors) to high-level variants used by the API.
 #[derive(Debug)]
@@ -92,6 +117,12 @@ pub enum AppError {
     UpstreamUnavailable(String),
     /// Upstream dependency did not answer within its deadline.
     UpstreamTimeout(String),
+    /// The end-to-end request deadline expired while waiting on a dependency
+    /// (Postgres, Redis or Soroban RPC). Always retryable.
+    RequestDeadlineExceeded {
+        /// Which dependency the request was waiting on when the budget ran out.
+        dependency: DeadlineDependency,
+    },
     /// Liquidity pool state is stale (older than the quote freshness window).
     StalePoolState(String),
     /// Liquidity pool state is not supported by the adopted pricing model.
@@ -157,6 +188,9 @@ impl fmt::Display for AppError {
             AppError::TokenStoreUnavailable => write!(f, "token store unavailable"),
             AppError::UpstreamUnavailable(msg) => write!(f, "upstream unavailable: {}", msg),
             AppError::UpstreamTimeout(msg) => write!(f, "upstream timeout: {}", msg),
+            AppError::RequestDeadlineExceeded { dependency } => {
+                write!(f, "request deadline exceeded while waiting on {}", dependency)
+            }
             AppError::StalePoolState(msg) => write!(f, "stale pool state: {}", msg),
             AppError::UnsupportedPoolState(msg) => write!(f, "unsupported pool state: {}", msg),
             AppError::InvalidSignature => write!(f, "invalid signature"),
@@ -205,6 +239,9 @@ impl AppError {
             }
             AppError::UpstreamUnavailable(_) => (S::BAD_GATEWAY, c::UPSTREAM_UNAVAILABLE),
             AppError::UpstreamTimeout(_) => (S::GATEWAY_TIMEOUT, c::UPSTREAM_TIMEOUT),
+            AppError::RequestDeadlineExceeded { .. } => {
+                (S::GATEWAY_TIMEOUT, c::REQUEST_DEADLINE_EXCEEDED)
+            }
             AppError::StalePoolState(_) => (S::CONFLICT, c::STALE_POOL_STATE),
             AppError::UnsupportedPoolState(_) => (S::UNPROCESSABLE_ENTITY, c::UNSUPPORTED_POOL_STATE),
             AppError::InvalidSignature => (S::UNAUTHORIZED, c::INVALID_SIGNATURE),
@@ -349,6 +386,18 @@ impl axum::response::IntoResponse for AppError {
                 });
                 error_response_with_details(status, code, details)
             }
+            AppError::RequestDeadlineExceeded { dependency } => {
+                let details = serde_json::json!({
+                    "reason": "request_deadline_exceeded",
+                    "dependency": dependency.as_str(),
+                });
+                let mut resp = error_response_with_details(status, code, details);
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("1"),
+                );
+                resp
+            }
             AppError::AbuseRejected(rejection) => {
                 let mut details = serde_json::Map::new();
                 details.insert(
@@ -395,5 +444,65 @@ impl axum::response::IntoResponse for AppError {
                     .into_response()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn request_deadline_exceeded_is_stable_and_retryable() {
+        for dependency in [
+            DeadlineDependency::Database,
+            DeadlineDependency::Redis,
+            DeadlineDependency::SorobanRpc,
+        ] {
+            let err = AppError::RequestDeadlineExceeded { dependency };
+            let (status, code) = err.status_and_code();
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+            assert_eq!(code, crate::response::error_codes::REQUEST_DEADLINE_EXCEEDED);
+            assert!(
+                crate::response::is_retryable(code),
+                "deadline expiry must be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn request_deadline_exceeded_is_distinct_from_permanent_failures() {
+        let deadline = AppError::RequestDeadlineExceeded {
+            dependency: DeadlineDependency::Database,
+        };
+        let permanent = AppError::DatabaseUnavailable;
+        assert_ne!(deadline.status_and_code().1, permanent.status_and_code().1);
+        assert_ne!(
+            deadline.status_and_code().1,
+            AppError::UpstreamTimeout("x".to_string()).status_and_code().1
+        );
+    }
+
+    #[test]
+    fn deadline_dependency_labels_are_stable() {
+        assert_eq!(DeadlineDependency::Database.as_str(), "database");
+        assert_eq!(DeadlineDependency::Redis.as_str(), "redis");
+        assert_eq!(DeadlineDependency::SorobanRpc.as_str(), "soroban_rpc");
+    }
+
+    #[test]
+    fn request_deadline_response_carries_retry_after_and_safe_details() {
+        use axum::response::IntoResponse;
+        let resp = AppError::RequestDeadlineExceeded {
+            dependency: DeadlineDependency::Redis,
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

@@ -151,7 +151,7 @@
 //! - **`renew_storage_ttl(env, pool_id)`**: Permissionless storage TTL maintenance (`Result<(), PredifiError>`).
 //! - **`get_contract_metadata(env)`**: Query comprehensive contract metadata (`ContractMetadata`).
 
-use soroban_sdk::{contractimpl, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contractimpl, Address, BytesN, Env, String, Symbol, Vec};
 
 use crate::{
     AddedToWhitelistEvent, ClaimWindowUpdateEvent, Config, ContractInfo, ContractMetadata,
@@ -163,7 +163,8 @@ use crate::{
     RecoveryChecklistConfiguredEvent, RecoveryCompleteEvent, RecoveryStepAttestedEvent,
     RemovedFromWhitelistEvent, ResolutionDelayUpdateEvent,
     StorageTtlRenewedEvent, TokenWhitelistAddedEvent, TokenWhitelistRemovedEvent, UnpauseEvent,
-    UpgradeEvent, CONTRACT_VERSION, DEFAULT_GLOBAL_MIN_STAKE, DEFAULT_PREDICTION_COOLDOWN_SECONDS,
+    UpgradeCancelledEvent, UpgradeEvent, UpgradeProposal, UpgradeProposedEvent, CONTRACT_VERSION,
+    MAX_UPGRADE_RATIONALE_LEN, UPGRADE_PROPOSAL_TTL_SECONDS, UPGRADE_TIMELOCK_SECONDS, DEFAULT_GLOBAL_MIN_STAKE, DEFAULT_PREDICTION_COOLDOWN_SECONDS,
     FEE_CHANGE_TIMELOCK_SECONDS, MAX_CLAIM_WINDOW, MAX_FEE_BPS, MAX_RESOLUTION_DELAY,
     MIN_CLAIM_WINDOW, MIN_FEE_CHANGE_DELAY_SECONDS,
 };
@@ -1360,7 +1361,73 @@ impl PredifiContract {
         whitelist
     }
 
-    /// Upgrade the contract Wasm code. Only callable by Admin (role 0).
+    /// Propose a Wasm upgrade for review (#417). Admin only.
+    ///
+    /// Records the Wasm hash and a non-empty rationale (at most
+    /// `MAX_UPGRADE_RATIONALE_LEN` bytes). The upgrade becomes executable
+    /// `UPGRADE_TIMELOCK_SECONDS` later and lapses after
+    /// `UPGRADE_PROPOSAL_TTL_SECONDS`. A new proposal replaces any pending one.
+    pub fn propose_upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm_hash: BytesN<32>,
+        rationale: String,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "propose_upgrade")?;
+        if rationale.len() == 0 || rationale.len() > MAX_UPGRADE_RATIONALE_LEN {
+            return Err(PredifiError::InvalidUpgradeRationale);
+        }
+        let now = env.ledger().timestamp();
+        env.storage().instance().set(
+            &DataKey::PendingUpgrade,
+            &UpgradeProposal {
+                wasm_hash: new_wasm_hash.clone(),
+                rationale: rationale.clone(),
+                proposed_by: admin.clone(),
+                proposed_at: now,
+            },
+        );
+        Self::extend_instance(&env);
+        UpgradeProposedEvent {
+            admin,
+            new_wasm_hash,
+            rationale,
+            executable_after: now + UPGRADE_TIMELOCK_SECONDS,
+            expires_at: now + UPGRADE_PROPOSAL_TTL_SECONDS,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel the pending upgrade proposal (#417). Admin only; allowed any time
+    /// before execution, including after the proposal has expired.
+    pub fn cancel_upgrade(env: Env, admin: Address) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "cancel_upgrade")?;
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(PredifiError::UpgradeNotProposed)?;
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        UpgradeCancelledEvent {
+            admin,
+            new_wasm_hash: proposal.wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The pending upgrade proposal, if any (#417).
+    pub fn get_pending_upgrade(env: Env) -> Option<UpgradeProposal> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
+    }
+
+    /// Execute a previously proposed upgrade. Only callable by Admin (role 0).
+    ///
+    /// `new_wasm_hash` must equal the reviewed hash from `propose_upgrade`, the
+    /// review delay must have elapsed and the proposal must not have expired.
     ///
     /// This operation is intentionally **not** gated by the pause flag so that
     /// an admin can remediate an emergency while the contract is paused.
@@ -1371,6 +1438,23 @@ impl PredifiContract {
     ) -> Result<(), PredifiError> {
         admin.require_auth();
         Self::require_admin_role(&env, &admin, "upgrade_contract")?;
+
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(PredifiError::UpgradeNotProposed)?;
+        if proposal.wasm_hash != new_wasm_hash {
+            return Err(PredifiError::UpgradeHashMismatch);
+        }
+        let now = env.ledger().timestamp();
+        if now < proposal.proposed_at + UPGRADE_TIMELOCK_SECONDS {
+            return Err(PredifiError::UpgradeTimelockActive);
+        }
+        if now > proposal.proposed_at + UPGRADE_PROPOSAL_TTL_SECONDS {
+            return Err(PredifiError::UpgradeProposalExpired);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
 
         let old_version: u32 = env
             .storage()
