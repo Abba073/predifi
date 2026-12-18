@@ -172,6 +172,8 @@ pub const EVENT_SCHEMAS_V1: &[EventSchemaEntry] = &[
     EventSchemaEntry { topic: "refund_policy_applied", field_count: 2 },
     EventSchemaEntry { topic: "refund_pool_settled", field_count: 2 },
     EventSchemaEntry { topic: "upgrade", field_count: 2 },
+    EventSchemaEntry { topic: "upgrade_proposed", field_count: 5 },
+    EventSchemaEntry { topic: "upgrade_cancelled", field_count: 2 },
     EventSchemaEntry { topic: "contract_upgraded", field_count: 2 },
     EventSchemaEntry { topic: "oracle_init", field_count: 2 },
     EventSchemaEntry { topic: "price_feed_updated", field_count: 2 },
@@ -2877,5 +2879,184 @@ pub struct LiquidityReservesUpdatedEvent {
     /// Total shares outstanding after the transition.
     pub total_shares: i128,
     /// Ledger timestamp of the transition.
+    pub timestamp: u64,
+}
+
+// ── Creator Bond Events ──────────────────────────────────────────────────────
+//
+// Creator bonds are refundable deposits posted by a market creator when a
+// market is created. They are held in escrow for the lifetime of the market and
+// settled once the market reaches an objectively verifiable terminal outcome:
+//
+// - `creator_bond_posted`    — the creator's bond was escrowed at creation.
+// - `creator_bond_refunded`  — the bond was returned after a valid resolution.
+// - `creator_bond_forfeited` — the bond was slashed after an abandoned or
+//                              invalid market outcome.
+// - `creator_bond_appeal_opened`   — an appeal against a forfeiture was opened.
+// - `creator_bond_appeal_resolved` — an appeal was decided (upheld or reversed).
+//
+// Each payload carries `schema_version` (pinned to [`EVENT_SCHEMA_VERSION`]) so
+// indexers can decode historic vectors without guessing the layout, and the
+// `pool_id` so bond outcomes can be reconciled per originating market.
+
+/// Emitted when a market creator posts a refundable bond at market creation.
+///
+/// # When Emitted
+/// Inside the market creation path, after the creator's bond transfer into
+/// escrow has succeeded and the pool record has been persisted. The bond is
+/// refundable and is settled by exactly one of [`CreatorBondRefundedEvent`] or
+/// [`CreatorBondForfeitedEvent`] when the market reaches a terminal outcome.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool the bond is associated with.
+/// - `creator` - Address of the market creator that posted the bond.
+/// - `asset` - Token contract address of the bond.
+/// - `amount` - Bond amount escrowed for this market.
+/// - `timestamp` - Ledger timestamp of the bond posting.
+#[contractevent(topics = ["creator_bond_posted"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondPostedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool the bond is associated with.
+    pub pool_id: u64,
+    /// Address of the market creator that posted the bond.
+    pub creator: Address,
+    /// Token contract address of the bond.
+    pub asset: Address,
+    /// Bond amount escrowed for this market.
+    pub amount: i128,
+    /// Ledger timestamp of the bond posting.
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is refunded after a valid market resolution.
+///
+/// # When Emitted
+/// Inside the bond settlement path when the market resolved normally (or was
+/// canceled through a no-fault path) and the escrowed bond is returned to the
+/// creator. Emitted after the refund transfer succeeds.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond is being refunded.
+/// - `creator` - Address of the market creator receiving the refund.
+/// - `asset` - Token contract address of the bond.
+/// - `amount` - Bond amount refunded.
+/// - `timestamp` - Ledger timestamp of the refund.
+#[contractevent(topics = ["creator_bond_refunded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondRefundedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond is being refunded.
+    pub pool_id: u64,
+    /// Address of the market creator receiving the refund.
+    pub creator: Address,
+    /// Token contract address of the bond.
+    pub asset: Address,
+    /// Bond amount refunded.
+    pub amount: i128,
+    /// Ledger timestamp of the refund.
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is forfeited after an abandoned or invalid market.
+///
+/// # When Emitted
+/// Inside the bond settlement path when the market reached an objectively
+/// verifiable failure outcome (e.g. abandoned before resolution, or declared
+/// invalid-oracle / no-contest through a creator-fault path) and the escrowed
+/// bond is slashed. Emitted after the forfeiture transfer succeeds.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond is being forfeited.
+/// - `creator` - Address of the market creator whose bond is forfeited.
+/// - `asset` - Token contract address of the bond.
+/// - `amount` - Bond amount forfeited.
+/// - `reason` - Machine-readable reason code for the forfeiture.
+/// - `timestamp` - Ledger timestamp of the forfeiture.
+#[contractevent(topics = ["creator_bond_forfeited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondForfeitedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond is being forfeited.
+    pub pool_id: u64,
+    /// Address of the market creator whose bond is forfeited.
+    pub creator: Address,
+    /// Token contract address of the bond.
+    pub asset: Address,
+    /// Bond amount forfeited.
+    pub amount: i128,
+    /// Machine-readable reason code for the forfeiture.
+    pub reason: u32,
+    /// Ledger timestamp of the forfeiture.
+    pub timestamp: u64,
+}
+
+/// Emitted when an appeal against a creator bond forfeiture is opened.
+///
+/// # When Emitted
+/// Inside the bond appeal path when an authorized party opens an appeal against
+/// a prior [`CreatorBondForfeitedEvent`]. The appeal is tracked until it is
+/// decided by [`CreatorBondAppealResolvedEvent`].
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond forfeiture is being appealed.
+/// - `appellant` - Address of the party opening the appeal.
+/// - `appeal_id` - Unique identifier of the appeal.
+/// - `timestamp` - Ledger timestamp of the appeal opening.
+#[contractevent(topics = ["creator_bond_appeal_opened"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondAppealOpenedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond forfeiture is being appealed.
+    pub pool_id: u64,
+    /// Address of the party opening the appeal.
+    pub appellant: Address,
+    /// Unique identifier of the appeal.
+    pub appeal_id: u64,
+    /// Ledger timestamp of the appeal opening.
+    pub timestamp: u64,
+}
+
+/// Emitted when an appeal against a creator bond forfeiture is resolved.
+///
+/// # When Emitted
+/// Inside the bond appeal resolution path when an authorized resolver decides a
+/// previously opened appeal. If the appeal is upheld the forfeiture stands; if
+/// it is reversed the bond is refunded to the creator.
+///
+/// # Event Fields
+/// - `schema_version` - Pinned event schema version for this payload layout.
+/// - `pool_id` - Pool whose bond forfeiture was appealed.
+/// - `appeal_id` - Unique identifier of the resolved appeal.
+/// - `resolver` - Address of the party resolving the appeal.
+/// - `upheld` - Whether the original forfeiture was upheld (`true`) or reversed (`false`).
+/// - `timestamp` - Ledger timestamp of the appeal resolution.
+#[contractevent(topics = ["creator_bond_appeal_resolved"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBondAppealResolvedEvent {
+    /// Pinned event schema version for this payload layout.
+    pub schema_version: u32,
+    /// Pool whose bond forfeiture was appealed.
+    pub pool_id: u64,
+    /// Unique identifier of the resolved appeal.
+    pub appeal_id: u64,
+    /// Address of the party resolving the appeal.
+    pub resolver: Address,
+    /// Whether the original forfeiture was upheld (`true`) or reversed (`false`).
+    pub upheld: bool,
+    /// Ledger timestamp of the appeal resolution.
     pub timestamp: u64,
 }
