@@ -6,6 +6,10 @@
 // source of truth.
 
 pub mod api_versioning;
+pub mod audit_search;
+pub mod backpressure;
+pub mod conditional_get;
+pub mod market_filter;
 pub mod abuse;
 pub mod cache_coalesce;
 pub mod categories;
