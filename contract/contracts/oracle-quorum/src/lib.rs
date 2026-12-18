@@ -20,13 +20,27 @@
 //! neither satisfy the quorum on its own nor move the median outside the range
 //! spanned by agreeing honest sources.
 //!
+//! ## Commit-reveal voting (issue #408)
+//!
+//! Multi-oracle resolution can additionally be driven by a two-phase
+//! commit-reveal vote so that no oracle can copy another oracle's answer:
+//!
+//! | Concern            | Rule                                                               |
+//! |--------------------|--------------------------------------------------------------------|
+//! | Commit phase       | Each allowlisted source submits `commit = H(domain, market, source, outcome, salt)` before `commit_deadline`. A second commit from the same source, an unknown source, or a commit after the deadline is rejected (`DuplicateCommit` / `UnknownSource` / `CommitPhaseClosed`). |
+//! | Reveal phase       | Each source reveals `(outcome, salt)` before `reveal_deadline`. The reveal must hash back to the stored commitment (`CommitmentMismatch`) and carry a valid outcome (`InvalidOutcome`). A source may only reveal once (`DuplicateReveal`). |
+//! | Quorum accounting  | Quorum is measured over *revealed* votes only. A source that commits but never reveals counts as committed-but-unrevealed and never contributes to quorum. |
+//! | Invalid reveals    | A reveal that fails validation is rejected and does not count; the source's commitment stays recorded so it cannot be re-used. |
+//! | Missed quorum      | If the reveal deadline passes with fewer than `min_agreeing` valid reveals, the vote resolves deterministically to [`VoteOutcome::Escalate`] (recovery path) rather than silently resolving. |
+//!
 //! ## Backward compatibility
 //!
 //! The existing single-source flow (`resolve_pool_from_price` with one
 //! whitelisted oracle) is unchanged; this crate is not wired into it. Switching a
 //! market to quorum resolution requires an explicitly approved migration that
 //! stores a [`QuorumConfig`] per market and routes resolution through
-//! [`resolve`].
+//! [`resolve`]. The pure [`resolve`] function is untouched by the commit-reveal
+//! addition; commit-reveal is an additive, opt-in API.
 
 #![no_std]
 
@@ -185,6 +199,268 @@ pub fn resolve<S: PartialEq>(
 
 fn lower_median(sorted: &[i128]) -> i128 {
     sorted[(sorted.len() - 1) / 2]
+}
+
+/// Domain separator mixed into every commitment hash so commitments cannot be
+/// replayed across markets or protocols.
+pub const COMMIT_DOMAIN: &[u8] = b"oracle-quorum/commit-reveal/v1";
+
+/// A single oracle's committed vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Commitment {
+    pub source: u32,
+    /// `H(COMMIT_DOMAIN, market, source, outcome, salt)`.
+    pub hash: [u8; 32],
+}
+
+/// A single oracle's revealed vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reveal {
+    pub source: u32,
+    pub outcome: i128,
+    pub salt: [u8; 32],
+}
+
+/// Deadlines for a commit-reveal vote, expressed in ledger time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoteSchedule {
+    /// Commits are accepted while `now <= commit_deadline`.
+    pub commit_deadline: u64,
+    /// Reveals are accepted while `commit_deadline < now <= reveal_deadline`.
+    pub reveal_deadline: u64,
+}
+
+impl VoteSchedule {
+    /// Validate that the schedule is well formed (`commit_deadline < reveal_deadline`).
+    pub fn validate(&self) -> Result<(), VoteError> {
+        if self.commit_deadline >= self.reveal_deadline {
+            return Err(VoteError::InvalidSchedule);
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic outcome of a commit-reveal vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteOutcome {
+    /// Quorum of valid reveals was reached; `value` is the lower median of the
+    /// revealed outcomes.
+    Resolved { value: i128, revealed: u32 },
+    /// Reveal deadline passed without reaching quorum; the market must escalate
+    /// (e.g. to governance or a fallback oracle) instead of resolving.
+    Escalate { revealed: u32, required: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteError {
+    /// `commit_deadline >= reveal_deadline`.
+    InvalidSchedule,
+    /// Commit submitted after `commit_deadline`.
+    CommitPhaseClosed,
+    /// Reveal submitted before the commit deadline (commit phase still open) or
+    /// after `reveal_deadline`.
+    RevealPhaseClosed,
+    /// Source is not in the configured allowlist.
+    UnknownSource,
+    /// Source already committed.
+    DuplicateCommit,
+    /// Source already revealed.
+    DuplicateReveal,
+    /// Reveal does not hash back to the recorded commitment.
+    CommitmentMismatch,
+    /// Revealed outcome is `<= 0` or above [`MAX_VALUE`].
+    InvalidOutcome,
+    /// Reveal submitted for a source that never committed.
+    NoCommitment,
+}
+
+/// Compute the commitment hash for `(market, source, outcome, salt)`.
+///
+/// Uses a simple, deterministic, dependency-free hash (FNV-1a 64-bit expanded
+/// to 32 bytes via a fixed mixing schedule) so the crate stays `no_std` with no
+/// external crypto dependency. Production deployments should swap this for a
+/// collision-resistant hash (e.g. Keccak-256) behind the same signature.
+pub fn commitment_hash(market: u64, source: u32, outcome: i128, salt: &[u8; 32]) -> [u8; 32] {
+    let mut state: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0x9e37_79b9_7f4a_7c15,
+        0xbf58_476d_1ce4_e5b9,
+        0x94d0_49bb_1331_11eb,
+    ];
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            for s in state.iter_mut() {
+                *s ^= b as u64;
+                *s = s.wrapping_mul(0x0000_0100_0000_01b3);
+                *s = s.rotate_left(13);
+            }
+        }
+    };
+    mix(COMMIT_DOMAIN);
+    mix(&market.to_le_bytes());
+    mix(&source.to_le_bytes());
+    mix(&outcome.to_le_bytes());
+    mix(salt);
+    let mut out = [0u8; 32];
+    for (i, s) in state.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// Commit-reveal vote state for one market.
+///
+/// The state is intentionally a plain value type (no storage) so it can be
+/// embedded in a contract's storage or driven by a test harness.
+#[derive(Clone, Debug)]
+pub struct CommitRevealVote<'a> {
+    pub market: u64,
+    pub config: QuorumConfig<'a, u32>,
+    pub schedule: VoteSchedule,
+    commitments: [Option<Commitment>; MAX_SOURCES],
+    commitment_len: usize,
+    reveals: [Option<Reveal>; MAX_SOURCES],
+    reveal_len: usize,
+}
+
+impl<'a> CommitRevealVote<'a> {
+    /// Create a new vote, validating the config and schedule.
+    pub fn new(
+        market: u64,
+        config: QuorumConfig<'a, u32>,
+        schedule: VoteSchedule,
+    ) -> Result<Self, VoteError> {
+        config.validate().map_err(|_| VoteError::InvalidSchedule)?;
+        schedule.validate()?;
+        Ok(Self {
+            market,
+            config,
+            schedule,
+            commitments: [None; MAX_SOURCES],
+            commitment_len: 0,
+            reveals: [None; MAX_SOURCES],
+            reveal_len: 0,
+        })
+    }
+
+    /// Number of commitments recorded so far.
+    pub fn committed(&self) -> u32 {
+        self.commitment_len as u32
+    }
+
+    /// Number of valid reveals recorded so far.
+    pub fn revealed(&self) -> u32 {
+        self.reveal_len as u32
+    }
+
+    /// Record a commitment. Rejects unknown sources, duplicates, and commits
+    /// after `commit_deadline`.
+    pub fn commit(&mut self, source: u32, hash: [u8; 32], now: u64) -> Result<(), VoteError> {
+        if now > self.schedule.commit_deadline {
+            return Err(VoteError::CommitPhaseClosed);
+        }
+        if !self.config.sources.contains(&source) {
+            return Err(VoteError::UnknownSource);
+        }
+        if self.commitments[..self.commitment_len]
+            .iter()
+            .any(|c| c.map(|c| c.source) == Some(source))
+        {
+            return Err(VoteError::DuplicateCommit);
+        }
+        if self.commitment_len >= MAX_SOURCES {
+            return Err(VoteError::DuplicateCommit);
+        }
+        self.commitments[self.commitment_len] = Some(Commitment { source, hash });
+        self.commitment_len += 1;
+        Ok(())
+    }
+
+    /// Record a reveal. Rejects reveals outside the reveal window, reveals for
+    /// sources that never committed, duplicate reveals, mismatched commitments,
+    /// and invalid outcomes.
+    pub fn reveal(&mut self, reveal: Reveal, now: u64) -> Result<(), VoteError> {
+        if now <= self.schedule.commit_deadline || now > self.schedule.reveal_deadline {
+            return Err(VoteError::RevealPhaseClosed);
+        }
+        if !self.config.sources.contains(&reveal.source) {
+            return Err(VoteError::UnknownSource);
+        }
+        let commitment = self.commitments[..self.commitment_len]
+            .iter()
+            .filter_map(|c| *c)
+            .find(|c| c.source == reveal.source)
+            .ok_or(VoteError::NoCommitment)?;
+        if self.reveals[..self.reveal_len]
+            .iter()
+            .any(|r| r.map(|r| r.source) == Some(reveal.source))
+        {
+            return Err(VoteError::DuplicateReveal);
+        }
+        if reveal.outcome <= 0 || reveal.outcome > MAX_VALUE {
+            return Err(VoteError::InvalidOutcome);
+        }
+        let expected = commitment_hash(
+            self.market,
+            reveal.source,
+            reveal.outcome,
+            &reveal.salt,
+        );
+        if expected != commitment.hash {
+            return Err(VoteError::CommitmentMismatch);
+        }
+        if self.reveal_len >= MAX_SOURCES {
+            return Err(VoteError::DuplicateReveal);
+        }
+        self.reveals[self.reveal_len] = Some(reveal);
+        self.reveal_len += 1;
+        Ok(())
+    }
+
+    /// Finalize the vote at `now`. Before `reveal_deadline` this returns
+    /// `Err(VoteError::RevealPhaseClosed)` because the vote is still open.
+    /// After the deadline it returns either `Resolved` (quorum reached) or
+    /// `Escalate` (quorum missed — deterministic recovery path).
+    pub fn finalize(&self, now: u64) -> Result<VoteOutcome, VoteError> {
+        if now <= self.schedule.reveal_deadline {
+            return Err(VoteError::RevealPhaseClosed);
+        }
+        let required = self.config.min_agreeing;
+        let revealed = self.reveal_len as u32;
+        if revealed < required {
+            return Ok(VoteOutcome::Escalate {
+                revealed,
+                required,
+            });
+        }
+        let mut values = [0i128; MAX_SOURCES];
+        let mut len = 0usize;
+        for r in self.reveals[..self.reveal_len].iter().flatten() {
+            values[len] = r.outcome;
+            len += 1;
+        }
+        let values = &mut values[..len];
+        values.sort_unstable();
+        let median = lower_median(values);
+        // Count agreeing reveals within the configured deviation.
+        let mut agreeing = 0u32;
+        for &v in values.iter() {
+            let deviation = (v - median).abs() * BPS_DENOMINATOR as i128;
+            if deviation <= self.config.max_deviation_bps as i128 * median {
+                agreeing += 1;
+            }
+        }
+        if agreeing < required {
+            return Ok(VoteOutcome::Escalate {
+                revealed: agreeing,
+                required,
+            });
+        }
+        Ok(VoteOutcome::Resolved {
+            value: median,
+            revealed: agreeing,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -470,5 +746,333 @@ mod tests {
         assert_eq!(resolve(&config(&SOURCES, 2), &obs, NOW).unwrap(), expected);
         obs.swap(0, 1);
         assert_eq!(resolve(&config(&SOURCES, 2), &obs, NOW).unwrap(), expected);
+    }
+
+    // ---- Commit-reveal voting tests (issue #408) ----
+
+    const MARKET: u64 = 42;
+    const COMMIT_DEADLINE: u64 = 1_000;
+    const REVEAL_DEADLINE: u64 = 2_000;
+
+    fn schedule() -> VoteSchedule {
+        VoteSchedule {
+            commit_deadline: COMMIT_DEADLINE,
+            reveal_deadline: REVEAL_DEADLINE,
+        }
+    }
+
+    fn salt(n: u8) -> [u8; 32] {
+        [n; 32]
+    }
+
+    fn make_vote() -> CommitRevealVote<'static> {
+        CommitRevealVote::new(MARKET, config(&SOURCES, 2), schedule()).unwrap()
+    }
+
+    fn commit_for(vote: &mut CommitRevealVote<'_>, source: u32, outcome: i128, s: u8, now: u64) {
+        let hash = commitment_hash(MARKET, source, outcome, &salt(s));
+        vote.commit(source, hash, now).unwrap();
+    }
+
+    #[test]
+    fn commit_reveal_happy_path_resolves() {
+        let mut vote = make_vote();
+        commit_for(&mut vote, 1, PRICE, 1, 100);
+        commit_for(&mut vote, 2, PRICE + 5, 2, 200);
+        commit_for(&mut vote, 3, PRICE - 5, 3, 300);
+        assert_eq!(vote.committed(), 3);
+        assert_eq!(vote.revealed(), 0);
+
+        vote.reveal(
+            Reveal {
+                source: 1,
+                outcome: PRICE,
+                salt: salt(1),
+            },
+            1_500,
+        )
+        .unwrap();
+        vote.reveal(
+            Reveal {
+                source: 2,
+                outcome: PRICE + 5,
+                salt: salt(2),
+            },
+            1_600,
+        )
+        .unwrap();
+        vote.reveal(
+            Reveal {
+                source: 3,
+                outcome: PRICE - 5,
+                salt: salt(3),
+            },
+            1_700,
+        )
+        .unwrap();
+        assert_eq!(vote.revealed(), 3);
+
+        let out = vote.finalize(REVEAL_DEADLINE + 1).unwrap();
+        assert_eq!(
+            out,
+            VoteOutcome::Resolved {
+                value: PRICE,
+                revealed: 3
+            }
+        );
+    }
+
+    #[test]
+    fn commit_after_deadline_is_rejected() {
+        let mut vote = make_vote();
+        let hash = commitment_hash(MARKET, 1, PRICE, &salt(1));
+        assert_eq!(
+            vote.commit(1, hash, COMMIT_DEADLINE + 1),
+            Err(VoteError::CommitPhaseClosed)
+        );
+        // Exactly on the deadline is still accepted.
+        assert_eq!(vote.commit(1, hash, COMMIT_DEADLINE), Ok(()));
+    }
+
+    #[test]
+    fn reveal_outside_window_is_rejected() {
+        let mut vote = make_vote();
+        commit_for(&mut vote, 1, PRICE, 1, 100);
+        let r = Reveal {
+            source: 1,
+            outcome: PRICE,
+            salt: salt(1),
+        };
+        // Still in commit phase.
+        assert_eq!(
+            vote.reveal(r, COMMIT_DEADLINE),
+            Err(VoteError::RevealPhaseClosed)
+        );
+        // After reveal deadline.
+        assert_eq!(
+            vote.reveal(r, REVEAL_DEADLINE + 1),
+            Err(VoteError::RevealPhaseClosed)
+        );
+        // Exactly on reveal deadline is accepted.
+        assert_eq!(vote.reveal(r, REVEAL_DEADLINE), Ok(()));
+    }
+
+    #[test]
+    fn duplicate_commit_and_reveal_are_rejected() {
+        let mut vote = make_vote();
+        commit_for(&mut vote, 1, PRICE, 1, 100);
+        let hash = commitment_hash(MARKET, 1, PRICE, &salt(1));
+        assert_eq!(
+            vote.commit(1, hash, 200),
+            Err(VoteError::DuplicateCommit)
+        );
+        vote.reveal(
+            Reveal {
+                source: 1,
+                outcome: PRICE,
+                salt: salt(1),
+            },
+            1_500,
+        )
+        .unwrap();
+        assert_eq!(
+            vote.reveal(
+                Reveal {
+                    source: 1,
+                    outcome: PRICE,
+                    salt: salt(1),
+                },
+                1_600
+            ),
+            Err(VoteError::DuplicateReveal)
+        );
+    }
+
+    #[test]
+    fn unknown_source_and_uncommitted_reveal_are_rejected() {
+        let mut vote = make_vote();
+        let hash = commitment_hash(MARKET, 9, PRICE, &salt(1));
+        assert_eq!(vote.commit(9, hash, 100), Err(VoteError::UnknownSource));
+        assert_eq!(
+            vote.reveal(
+                Reveal {
+                    source: 2,
+                    outcome: PRICE,
+                    salt: salt(2),
+                },
+                1_500
+            ),
+            Err(VoteError::NoCommitment)
+        );
+    }
+
+    #[test]
+    fn mismatched_commitment_is_rejected() {
+        let mut vote = make_vote();
+        commit_for(&mut vote, 1, PRICE, 1, 100);
+        // Wrong outcome.
+        assert_eq!(
+            vote.reveal(
+                Reveal {
+                    source: 1,
+                    outcome: PRICE + 1,
+                    salt: salt(1),
+                },
+                1_500
+            ),
+            Err(VoteError::CommitmentMismatch)
+        );
+        // Wrong salt.
+        assert_eq!(
+            vote.reveal(
+                Reveal {
+                    source: 1,
+                    outcome: PRICE,
+                    salt: salt(2),
+                },
+                1_500
+            ),
+            Err(VoteError::CommitmentMismatch)
+        );
+        // Correct reveal still works after rejected attempts.
+        assert_eq!(
+            vote.reveal(
+                Reveal {
+                    source: 1,
+                    outcome: PRICE,
+                    salt: salt(1),
+                },
+                1_500
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn invalid_outcome_is_rejected() {
+        let mut vote = make_vote();
+        for bad in [0i128, -1, MAX_VALUE + 1] {
+            let hash = commitment_hash(MARKET, 1, bad, &salt(1));
+            // Commit accepts any hash; validation happens at reveal.
+            let mut v = make_vote();
+            v.commit(1, hash, 100).unwrap();
+            assert_eq!(
+                v.reveal(
+                    Reveal {
+                        source: 1,
+                        outcome: bad,
+                        salt: salt(1),
+                    },
+                    1_500
+                ),
+                Err(VoteError::InvalidOutcome)
+            );
+        }
+        // Sanity: the shared vote is untouched.
+        commit_for(&mut vote, 1, PRICE, 1, 100);
+        assert_eq!(vote.committed(), 1);
+    }
+
+    #[test]
+    fn missed_reveal_quorum_escalates() {
+        let mut vote = make_vote();
+        // All three commit, only one reveals.
+        commit_for(&mut vote, 1, PRICE, 1, 100);
+        commit_for(&mut vote, 2, PRICE, 2, 200);
+        commit_for(&mut vote, 3, PRICE, 3, 300);
+        vote.reveal(
+            Reveal {
+                source: 1,
+                outcome: PRICE,
+                salt: salt(1),
+            },
+            1_500,
+        )
+        .unwrap();
+        // Before deadline, finalize is not allowed.
+        assert_eq!(
+            vote.finalize(REVEAL_DEADLINE),
+            Err(VoteError::RevealPhaseClosed)
+        );
+        // After deadline, quorum missed -> deterministic escalation.
+        assert_eq!(
+            vote.finalize(REVEAL_DEADLINE + 1),
+            Ok(VoteOutcome::Escalate {
+                revealed: 1,
+                required: 2
+            })
+        );
+    }
+
+    #[test]
+    fn disagreeing_reveals_escalate() {
+        let mut vote = make_vote();
+        commit_for(&mut vote, 1, PRICE, 1, 100);
+        commit_for(&mut vote, 2, PRICE * 2, 2, 200);
+        commit_for(&mut vote, 3, PRICE * 4, 3, 300);
+        vote.reveal(
+            Reveal {
+                source: 1,
+                outcome: PRICE,
+                salt: salt(1),
+            },
+            1_500,
+        )
+        .unwrap();
+        vote.reveal(
+            Reveal {
+                source: 2,
+                outcome: PRICE * 2,
+                salt: salt(2),
+            },
+            1_600,
+        )
+        .unwrap();
+        vote.reveal(
+            Reveal {
+                source: 3,
+                outcome: PRICE * 4,
+                salt: salt(3),
+            },
+            1_700,
+        )
+        .unwrap();
+        assert_eq!(
+            vote.finalize(REVEAL_DEADLINE + 1),
+            Ok(VoteOutcome::Escalate {
+                revealed: 1,
+                required: 2
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_schedule_is_rejected() {
+        let bad = VoteSchedule {
+            commit_deadline: 2_000,
+            reveal_deadline: 1_000,
+        };
+        assert_eq!(bad.validate(), Err(VoteError::InvalidSchedule));
+        let equal = VoteSchedule {
+            commit_deadline: 1_000,
+            reveal_deadline: 1_000,
+        };
+        assert_eq!(equal.validate(), Err(VoteError::InvalidSchedule));
+        assert_eq!(
+            CommitRevealVote::new(MARKET, config(&SOURCES, 2), bad).err(),
+            Some(VoteError::InvalidSchedule)
+        );
+    }
+
+    #[test]
+    fn commitment_hash_is_deterministic_and_domain_separated() {
+        let a = commitment_hash(MARKET, 1, PRICE, &salt(1));
+        let b = commitment_hash(MARKET, 1, PRICE, &salt(1));
+        assert_eq!(a, b);
+        // Different market, source, outcome, or salt all produce different hashes.
+        assert_ne!(a, commitment_hash(MARKET + 1, 1, PRICE, &salt(1)));
+        assert_ne!(a, commitment_hash(MARKET, 2, PRICE, &salt(1)));
+        assert_ne!(a, commitment_hash(MARKET, 1, PRICE + 1, &salt(1)));
+        assert_ne!(a, commitment_hash(MARKET, 1, PRICE, &salt(2)));
     }
 }
