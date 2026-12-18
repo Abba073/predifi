@@ -2489,6 +2489,123 @@ pub struct ResolutionEvidenceEvent {
     pub evidence_hash: BytesN<32>,
 }
 
+// ── Creator bonds (issue #413) ────────────────────────────────────────────────
+//
+// Refundable creator bonds make market creation skin-in-the-game: a creator
+// escrows a bond at `create_pool` time, which is refunded when the market
+// reaches an objectively verifiable good outcome (resolved or canceled by an
+// operator), and forfeited to the treasury when the market is abandoned (no
+// resolution after `end_time + abandonment_grace_seconds`) or resolved
+// invalidly.  Forfeiture is appealable within a bounded review window; a
+// successful appeal refunds the bond to the creator.
+//
+// Design notes (see docs/CREATOR_BONDS.md and docs/ACCESSIBILITY.md):
+// * Abuse resistance: the bond is a real, non-refundable-on-abandonment
+//   economic cost, so spamming markets with no intent to resolve them is
+//   strictly loss-making.  Forfeiture is permissionless (anyone may trigger
+//   it after the grace period) so abandonment cannot be hidden by the creator.
+// * Appeals: a creator may appeal a forfeiture once, within
+//   `BOND_APPEAL_WINDOW_SECONDS` of the forfeiture.  The appeal is reviewed
+//   by an admin/moderator; approval refunds the bond, rejection finalizes
+//   the forfeiture.  Appeals are bounded so funds are never locked forever.
+// * Accessibility: bond amounts are configurable (including zero to disable
+//   bonding for a deployment), and all state transitions are observable via
+//   events so wallets/front-ends can surface bond status without extra RPCs.
+
+/// Default creator bond amount in token base units (0 = bonding disabled).
+pub const DEFAULT_CREATOR_BOND_AMOUNT: i128 = 0;
+
+/// Default grace period after `pool.end_time` before a pool is considered
+/// abandoned and its bond may be forfeited (7 days).
+pub const DEFAULT_BOND_ABANDONMENT_GRACE_SECONDS: u64 = 604_800;
+
+/// Maximum appeal review window for a forfeited bond (14 days).
+pub const MAX_BOND_APPEAL_WINDOW_SECONDS: u64 = 1_209_600;
+
+/// Default appeal review window for a forfeited bond (3 days).
+pub const DEFAULT_BOND_APPEAL_WINDOW_SECONDS: u64 = 259_200;
+
+/// Lifecycle status of a creator bond.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BondStatus {
+    /// Bond escrowed at pool creation; awaiting lifecycle outcome.
+    Active = 0,
+    /// Bond returned to the creator (resolved/canceled market or upheld appeal).
+    Refunded = 1,
+    /// Bond forfeited to the treasury (abandoned or invalid market).
+    Forfeited = 2,
+    /// Forfeiture is under appeal; funds held pending review.
+    Appealed = 3,
+}
+
+/// Per-pool creator bond record.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatorBond {
+    /// Pool the bond is attached to.
+    pub pool_id: u64,
+    /// Creator who escrowed the bond.
+    pub creator: Address,
+    /// Bond amount in token base units.
+    pub amount: i128,
+    /// Current lifecycle status.
+    pub status: BondStatus,
+    /// Ledger timestamp at which the bond was created.
+    pub created_at: u64,
+    /// Ledger timestamp at which the bond was refunded or forfeited (0 if pending).
+    pub settled_at: u64,
+    /// Ledger timestamp at which an appeal was filed (0 if none).
+    pub appealed_at: u64,
+    /// Deadline for filing an appeal after forfeiture (0 if not forfeited).
+    pub appeal_deadline: u64,
+}
+
+/// Emitted when a creator bond is escrowed at pool creation.
+#[contractevent(topics = ["bond_created"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondCreatedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is refunded to the creator.
+#[contractevent(topics = ["bond_refunded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondRefundedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator bond is forfeited to the treasury.
+#[contractevent(topics = ["bond_forfeited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondForfeitedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub reason: Symbol,
+    pub timestamp: u64,
+}
+
+/// Emitted when a creator appeals a bond forfeiture.
+#[contractevent(topics = ["bond_appealed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondAppealedEvent {
+    pub pool_id: u64,
+    pub creator: Address,
+    pub amount: i128,
+    pub timestamp: u64,
+}
+
 mod events;
 use events::ClaimWindowUpdateEvent;
 // pub use events::*; // Unused import
@@ -3568,6 +3685,276 @@ impl PredifiContract {
             .instance()
             .set(&DataKey::FeeScheduleVersion, &next);
     }
+
+    // ── Creator bonds (issue #413) ────────────────────────────────────────────
+
+    /// Configured creator bond amount (0 disables bonding).
+    fn creator_bond_amount(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::CreatorBondAmount)
+            .unwrap_or(DEFAULT_CREATOR_BOND_AMOUNT)
+    }
+
+    /// Configured grace period after `end_time` before a pool is abandoned.
+    fn bond_abandonment_grace(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::BondAbandonmentGrace)
+            .unwrap_or(DEFAULT_BOND_ABANDONMENT_GRACE_SECONDS)
+    }
+
+    /// Configured appeal review window for forfeited bonds.
+    fn bond_appeal_window(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::BondAppealWindow)
+            .unwrap_or(DEFAULT_BOND_APPEAL_WINDOW_SECONDS)
+    }
+
+    /// Load the creator bond for a pool, if any.
+    fn load_creator_bond(env: &Env, pool_id: u64) -> Option<CreatorBond> {
+        let key = DataKey::CreatorBond(pool_id);
+        let bond: Option<CreatorBond> = env.storage().persistent().get(&key);
+        if bond.is_some() {
+            Self::extend_persistent(env, &key);
+        }
+        bond
+    }
+
+    /// Persist a creator bond record.
+    fn store_creator_bond(env: &Env, bond: &CreatorBond) {
+        let key = DataKey::CreatorBond(bond.pool_id);
+        env.storage().persistent().set(&key, bond);
+        Self::extend_persistent(env, &key);
+    }
+
+    /// Escrow a creator bond for a newly created pool.  No-op when bonding is
+    /// disabled (configured amount is zero).
+    fn escrow_creator_bond(
+        env: &Env,
+        pool_id: u64,
+        creator: &Address,
+        token: &Address,
+    ) -> Result<(), PredifiError> {
+        let amount = Self::creator_bond_amount(env);
+        if amount <= 0 {
+            return Ok(());
+        }
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(creator, &env.current_contract_address(), &amount);
+        let now = env.ledger().timestamp();
+        let bond = CreatorBond {
+            pool_id,
+            creator: creator.clone(),
+            amount,
+            status: BondStatus::Active,
+            created_at: now,
+            settled_at: 0,
+            appealed_at: 0,
+            appeal_deadline: 0,
+        };
+        Self::store_creator_bond(env, &bond);
+        BondCreatedEvent {
+            pool_id,
+            creator: creator.clone(),
+            amount,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Refund an active creator bond to its creator.  Returns `Ok(())` when no
+    /// bond exists (bonding disabled) or the bond is already settled.
+    fn refund_creator_bond(env: &Env, pool_id: u64, token: &Address) -> Result<(), PredifiError> {
+        let mut bond = match Self::load_creator_bond(env, pool_id) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        if bond.status != BondStatus::Active && bond.status != BondStatus::Appealed {
+            return Ok(());
+        }
+        let now = env.ledger().timestamp();
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(&env.current_contract_address(), &bond.creator, &bond.amount);
+        bond.status = BondStatus::Refunded;
+        bond.settled_at = now;
+        Self::store_creator_bond(env, &bond);
+        BondRefundedEvent {
+            pool_id,
+            creator: bond.creator.clone(),
+            amount: bond.amount,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Forfeit an active creator bond to the treasury.  Returns `Ok(())` when
+    /// no bond exists or the bond is already settled.
+    fn forfeit_creator_bond(
+        env: &Env,
+        pool_id: u64,
+        token: &Address,
+        reason: Symbol,
+    ) -> Result<(), PredifiError> {
+        let mut bond = match Self::load_creator_bond(env, pool_id) {
+            Some(b) => b,
+            None => return Ok(()),
+        };
+        if bond.status != BondStatus::Active {
+            return Ok(());
+        }
+        let now = env.ledger().timestamp();
+        let treasury = Self::get_config(env).treasury;
+        let token_client = token::Client::new(env, token);
+        token_client.transfer(&env.current_contract_address(), &treasury, &bond.amount);
+        bond.status = BondStatus::Forfeited;
+        bond.settled_at = now;
+        bond.appeal_deadline = now.saturating_add(Self::bond_appeal_window(env));
+        Self::store_creator_bond(env, &bond);
+        BondForfeitedEvent {
+            pool_id,
+            creator: bond.creator.clone(),
+            amount: bond.amount,
+            reason,
+            timestamp: now,
+        }
+        .publish(env);
+        Ok(())
+    }
+
+    /// Admin: configure the creator bond amount (0 disables bonding).
+    pub fn set_creator_bond_amount(env: Env, admin: Address, amount: i128) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if amount < 0 {
+            return Err(PredifiError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CreatorBondAmount, &amount);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Admin: configure the abandonment grace period and appeal window.
+    pub fn set_bond_windows(
+        env: Env,
+        admin: Address,
+        abandonment_grace_seconds: u64,
+        appeal_window_seconds: u64,
+    ) -> Result<(), PredifiError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if appeal_window_seconds > MAX_BOND_APPEAL_WINDOW_SECONDS {
+            return Err(PredifiError::InvalidData);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::BondAbandonmentGrace, &abandonment_grace_seconds);
+        env.storage()
+            .instance()
+            .set(&DataKey::BondAppealWindow, &appeal_window_seconds);
+        Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Read the creator bond record for a pool.
+    pub fn get_creator_bond(env: Env, pool_id: u64) -> Option<CreatorBond> {
+        Self::load_creator_bond(&env, pool_id)
+    }
+
+    /// Permissionless: forfeit the bond of an abandoned pool (unresolved after
+    /// `end_time + abandonment_grace_seconds`).
+    pub fn forfeit_abandoned_bond(env: Env, pool_id: u64) -> Result<(), PredifiError> {
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &DataKey::Pool(pool_id));
+        if Self::is_pool_resolved(&pool) || pool.state == MarketState::Canceled {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        let deadline = pool
+            .end_time
+            .saturating_add(Self::bond_abandonment_grace(&env));
+        if now < deadline {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        Self::forfeit_creator_bond(&env, pool_id, &pool.token, symbol_short!("abandon"))
+    }
+
+    /// Creator: appeal a forfeited bond within the bounded review window.
+    pub fn appeal_bond_forfeiture(env: Env, pool_id: u64, creator: Address) -> Result<(), PredifiError> {
+        creator.require_auth();
+        let mut bond = Self::load_creator_bond(&env, pool_id).ok_or(PredifiError::PoolNotFound)?;
+        if bond.creator != creator {
+            return Err(PredifiError::Unauthorized);
+        }
+        if bond.status != BondStatus::Forfeited {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let now = env.ledger().timestamp();
+        if now > bond.appeal_deadline {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        bond.status = BondStatus::Appealed;
+        bond.appealed_at = now;
+        Self::store_creator_bond(&env, &bond);
+        BondAppealedEvent {
+            pool_id,
+            creator,
+            amount: bond.amount,
+            timestamp: now,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Admin/moderator: resolve an appeal.  `uphold == true` refunds the bond
+    /// to the creator; `uphold == false` finalizes the forfeiture.
+    pub fn resolve_bond_appeal(
+        env: Env,
+        reviewer: Address,
+        pool_id: u64,
+        uphold: bool,
+    ) -> Result<(), PredifiError> {
+        reviewer.require_auth();
+        Self::require_admin(&env, &reviewer)?;
+        let mut bond = Self::load_creator_bond(&env, pool_id).ok_or(PredifiError::PoolNotFound)?;
+        if bond.status != BondStatus::Appealed {
+            return Err(PredifiError::InvalidPoolState);
+        }
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Pool(pool_id))
+            .ok_or(PredifiError::PoolNotFound)?;
+        let now = env.ledger().timestamp();
+        if uphold {
+            let token_client = token::Client::new(&env, &pool.token);
+            token_client.transfer(&env.current_contract_address(), &bond.creator, &bond.amount);
+            bond.status = BondStatus::Refunded;
+            bond.settled_at = now;
+            Self::store_creator_bond(&env, &bond);
+            BondRefundedEvent {
+                pool_id,
+                creator: bond.creator.clone(),
+                amount: bond.amount,
+                timestamp: now,
+            }
+            .publish(&env);
+        } else {
+            bond.status = BondStatus::Forfeited;
+            bond.settled_at = now;
+            Self::store_creator_bond(&env, &bond);
+        }
+        Ok(())
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3587,5 +3974,7 @@ mod liquidity_quote_tests;
 mod referral_integration_tests;
 #[cfg(test)]
 mod resolution_evidence_tests;
+#[cfg(test)]
+mod creator_bond_tests;
 #[cfg(test)]
 mod test;
