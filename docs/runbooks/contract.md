@@ -17,6 +17,175 @@ That RFC is the normative reference for LP behaviour; implementation approval
 requires contract maintainer review and passing conservation property tests as
 described there.
 
+Creator bonds, per-market protocol revenue accounting, and end-to-end request
+deadlines are specified in
+[RFC 0002: Creator Bonds, Revenue Attribution, and Request Deadlines](../rfcs/0002-creator-bonds-revenue-and-deadlines.md).
+That RFC is the normative reference for bond lifecycle, revenue reconciliation,
+and deadline semantics; implementation approval requires contract maintainer
+review and passing the invariant tests described there.
+
+---
+
+## CreatorBondLifecycle
+
+**Owner:** contract-oncall · **Severity:** high
+
+**User impact:** A market creator's refundable bond is held, refunded, or
+forfeited incorrectly. Creators may see funds locked longer than expected, or
+markets may be published without the bond that backs them.
+
+**Model (see RFC 0002 for the normative rules):**
+- A creator posts a refundable bond when creating a market. The bond is held
+  by the contract, not by the backend, and is recorded per market ID.
+- **Refund** is the default outcome: the bond returns to the creator when the
+  market reaches a valid terminal state (resolved, or cancelled through the
+  normal admin path) within the lifecycle window.
+- **Forfeit** happens only on objectively verifiable outcomes, never on
+  subjective judgement:
+  1. the market is abandoned — it passes its resolution deadline with no
+     resolution submitted and no admin cancellation; or
+  2. the market is invalid — resolution is submitted with an invalid-market
+     outcome that the contract can verify against its own state.
+- Forfeited bonds are routed per RFC 0002 (treasury and/or LP compensation);
+  the routing is fixed at forfeit time and is auditable on-chain.
+
+**Appeals:**
+1. A creator may appeal a forfeit within the appeal window defined in RFC 0002
+   by submitting an on-chain appeal with the disputed market ID.
+2. Appeals are reviewed by the contract maintainers using the evidence
+   recorded on-chain (deadlines, resolution submissions, cancellation events).
+   Off-chain evidence is not accepted as a basis for reversing a forfeit.
+3. An upheld appeal returns the bond to the creator; a rejected appeal leaves
+   the forfeit in place. Both outcomes emit an event so the backend can
+   reconcile.
+
+**Abuse resistance:**
+- Bonds must be large enough to make spam markets uneconomic; the minimum is a
+  contract parameter, not a backend setting.
+- Bond amounts are per-market and immutable after creation, so a creator cannot
+  reduce exposure after publishing.
+- Forfeit triggers are derived only from contract state, so neither the backend
+  nor an admin can forfeit a bond arbitrarily.
+- Repeated abandonment by the same creator is visible on-chain and is the input
+  to any future rate-limiting design; do not add off-chain blacklists as a
+  mitigation.
+
+**Accessibility impact:** creators must fund a bond before publishing, which
+raises the cost of entry. Document the minimum bond and refund timeline in
+creator-facing material whenever the parameter changes.
+
+**Diagnosis:**
+1. Compare the market's bond record on-chain with the backend's view:
+   `GET /api/v1/pools/<id>` includes bond status when the backend is on a
+   compatible release.
+2. Check the market's resolution deadline and whether a resolution or
+   cancellation event exists after it.
+3. Check for appeal events on the market ID before assuming a forfeit is final.
+
+**Safe mitigation:**
+1. **Backend shows the wrong bond status:** roll back the backend release; do
+   not attempt to move funds.
+2. **Bond parameter misconfigured at deploy:** follow the contract change
+   workflow in the [maintainer handbook](../maintainer-handbook.md). Do not
+   change bond parameters on a live contract without maintainer approval.
+3. **Suspected incorrect forfeit:** open an appeal per the process above
+   rather than calling admin functions directly.
+
+**Verification:** For a sample of recently created markets, the on-chain bond
+record matches `GET /api/v1/pools/<id>`, and refund/forfeit events reconcile
+with treasury balances.
+
+**Rollback:** Restore the previous backend release or contract ID. Bond state
+is on-chain and is not rolled back by a backend deploy.
+
+**Escalation:** Page `@Web3Novalabs/maintainers` for any suspected incorrect
+forfeit or appeal dispute. Otherwise, not mitigated in 30 minutes → secondary
+contract-oncall and backend-oncall.
+
+---
+
+## PerMarketRevenueReconciliation
+
+**Owner:** contract-oncall · **Severity:** medium
+
+**User impact:** Protocol fees or referral allocations are attributed to the
+wrong market, or the per-market view does not match treasury totals. Users are
+not directly blocked, but revenue reporting and payouts become unauditable.
+
+**Model (see RFC 0002 for the normative rules):**
+- Every protocol fee and referral allocation is recorded against the
+  originating market ID at the point the contract moves the tokens.
+- The per-market view is derived from those records and must reconcile with
+  actual token movements and with treasury totals over the same window.
+- Reconciliation is a read-only operation; it never moves funds.
+
+**Diagnosis:**
+1. Compare the per-market totals for a window against treasury balance deltas
+   for the same window.
+2. Check for markets whose fees were recorded but whose token movement is
+   missing (or vice versa) — this indicates a partial failure or a backend
+   release that predates per-market attribution.
+3. Check whether the contract was upgraded mid-window; attribution records
+   before and after an upgrade may use different event shapes.
+
+**Safe mitigation:**
+1. **Attribution mismatch after a deploy:** roll back the backend release and
+   re-run reconciliation for the affected window.
+2. **Contract-side attribution bug:** do not adjust treasury balances manually.
+   Follow the contract change workflow in the
+   [maintainer handbook](../maintainer-handbook.md) for the forward fix.
+
+**Verification:** Per-market fee and referral totals for the window equal the
+treasury delta for the same window, and the reconciliation report is attached
+to the incident.
+
+**Rollback:** Restore the previous backend release; on-chain attribution
+records are immutable.
+
+**Escalation:** Not mitigated in 30 minutes → secondary contract-oncall and
+backend-oncall. Escalate to maintainers if treasury totals themselves are
+inconsistent.
+
+---
+
+## RequestDeadlinesInContractOperations
+
+**Owner:** contract-oncall · **Severity:** medium
+
+**User impact:** Contract reads and writes issued by the backend hang instead
+of failing fast, tying up request handlers and connection pools. Users see
+slow or stuck pages rather than a clear retryable error.
+
+**Model (see RFC 0002 for the normative rules):**
+- Each inbound request carries a deadline budget that is propagated to
+  Postgres, Redis, and Soroban RPC calls. When the budget expires, in-flight
+  work is cancelled and the caller receives a stable retryable error.
+- Deadline expiry is not a contract failure: the contract state is unchanged
+  and the operation can be retried safely.
+
+**Diagnosis:**
+1. Look for deadline-expiry errors in logs:
+   `{job="predifi", service="backend"} |~ "(?i)(deadline|budget|timeout)" | level="WARN"`
+2. Check whether expiries cluster on contract calls — that points at RPC
+   latency, not at the contract.
+3. Confirm the RPC provider's latency and error rate before assuming a
+   contract-side problem.
+
+**Safe mitigation:**
+1. **RPC latency:** switch `PREDIFI_STELLAR_RPC_URL` to the backup provider
+   and restart instances one at a time.
+2. **Deadline budget too tight for a known-slow call:** raise the budget via
+   configuration only after confirming the call is genuinely slow, and record
+   the change in the incident.
+
+**Verification:** Deadline-expiry rate returns to baseline and no request
+handlers remain stuck past their budget.
+
+**Rollback:** Restore the previous deadline configuration and restart.
+
+**Escalation:** Not mitigated in 30 minutes → secondary contract-oncall and
+backend-oncall.
+
 ---
 
 ## ContractInteractionFailures

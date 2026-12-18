@@ -661,6 +661,13 @@ pub const EVENT_SCHEMA_VERSION: u32 = 1;
 /// **Used for:** Calculating `PendingFeeChange.effective_at` when queuing fee changes.
 pub const FEE_CHANGE_TIMELOCK_SECONDS: u64 = 86_400;
 
+/// Minimum review delay between `propose_upgrade` and `upgrade_contract` (#417).
+pub const UPGRADE_TIMELOCK_SECONDS: u64 = 86_400;
+/// A proposal lapses this long after it was made; it must then be re-proposed (#417).
+pub const UPGRADE_PROPOSAL_TTL_SECONDS: u64 = 7 * 86_400;
+/// Maximum rationale length in bytes (#417).
+pub const MAX_UPGRADE_RATIONALE_LEN: u32 = 256;
+
 // ═══════════════════════════════════════════════════════════════════════════
 // EMERGENCY PAUSE OPERATION MATRIX
 // ═══════════════════════════════════════════════════════════════════════════
