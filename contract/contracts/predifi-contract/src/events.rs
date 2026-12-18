@@ -2711,6 +2711,376 @@ pub struct OracleFreshnessBoundsSetEvent {
     pub max_freshness: u64,
 }
 
+// ── Oracle Signer Rotation Events (#405) ─────────────────────────────────────
+
+/// Emitted when an admin registers a new oracle signing key for a domain.
+///
+/// # When Emitted
+/// Inside the signer-rotation path when an authorized admin adds a new
+/// signer public key to the governed signer set for a given domain separator.
+/// The new key becomes eligible to sign oracle payloads once the rotation
+/// takes effect.
+///
+/// # Event Fields
+/// - `admin` - Admin address performing the rotation.
+/// - `domain` - Domain separator the signer is bound to (prevents cross-domain replay).
+/// - `signer` - 32-byte public key of the newly registered signer.
+/// - `effective_at` - Ledger timestamp from which the signer is accepted.
+#[contractevent(topics = ["oracle_signer_added"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleSignerAddedEvent {
+    /// Admin address performing the rotation.
+    pub admin: Address,
+    /// Domain separator the signer is bound to.
+    pub domain: Symbol,
+    /// 32-byte public key of the newly registered signer.
+    pub signer: BytesN<32>,
+    /// Ledger timestamp from which the signer is accepted.
+    pub effective_at: u64,
+}
+
+/// Emitted when an admin revokes an oracle signing key for a domain.
+///
+/// # When Emitted
+/// Inside the signer-rotation path when an authorized admin removes a signer
+/// public key from the governed signer set. Payloads signed by a revoked key
+/// are rejected from `revoked_at` onward.
+///
+/// # Event Fields
+/// - `admin` - Admin address performing the rotation.
+/// - `domain` - Domain separator the signer was bound to.
+/// - `signer` - 32-byte public key of the revoked signer.
+/// - `revoked_at` - Ledger timestamp from which the signer is rejected.
+#[contractevent(topics = ["oracle_signer_revoked"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleSignerRevokedEvent {
+    /// Admin address performing the rotation.
+    pub admin: Address,
+    /// Domain separator the signer was bound to.
+    pub domain: Symbol,
+    /// 32-byte public key of the revoked signer.
+    pub signer: BytesN<32>,
+    /// Ledger timestamp from which the signer is rejected.
+    pub revoked_at: u64,
+}
+
+/// Emitted when a signed oracle payload is accepted on-chain.
+///
+/// # When Emitted
+/// After signature verification, domain separation, timestamp freshness, asset
+/// binding and replay-protection checks all pass and the payload is applied.
+///
+/// # Event Fields
+/// - `domain` - Domain separator the payload was signed under.
+/// - `signer` - 32-byte public key of the signer that produced the signature.
+/// - `nonce` - Monotonic replay-protection nonce consumed by this payload.
+/// - `asset` - Asset address the payload is bound to.
+/// - `timestamp` - Payload timestamp validated against freshness bounds.
+#[contractevent(topics = ["oracle_payload_verified"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OraclePayloadVerifiedEvent {
+    /// Domain separator the payload was signed under.
+    pub domain: Symbol,
+    /// 32-byte public key of the signer that produced the signature.
+    pub signer: BytesN<32>,
+    /// Monotonic replay-protection nonce consumed by this payload.
+    pub nonce: u64,
+    /// Asset address the payload is bound to.
+    pub asset: Address,
+    /// Payload timestamp validated against freshness bounds.
+    pub timestamp: u64,
+}
+
+// ── Per-Feed Circuit Breaker Events (#406) ───────────────────────────────────
+
+/// Emitted when a feed transitions between circuit-breaker states.
+///
+/// # When Emitted
+/// Whenever a governed feed changes state (e.g. `Active -> Stale`,
+/// `Active -> Discontinuous`, `Active -> Paused`, `Stale -> Recovered`).
+/// Transitions are bounded and deterministic so affected markets can be
+/// resolved consistently off-chain.
+///
+/// # Event Fields
+/// - `feed_id` - Governed feed identifier whose state changed.
+/// - `from_state` - Numeric state code before the transition
+///   (0=Active, 1=Stale, 2=Discontinuous, 3=Paused, 4=Recovered).
+/// - `to_state` - Numeric state code after the transition.
+/// - `reason_code` - Deterministic reason code for the transition.
+/// - `timestamp` - Ledger timestamp of the transition.
+#[contractevent(topics = ["feed_circuit_breaker_transition"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedCircuitBreakerTransitionEvent {
+    /// Governed feed identifier whose state changed.
+    pub feed_id: Symbol,
+    /// Numeric state code before the transition.
+    pub from_state: u32,
+    /// Numeric state code after the transition.
+    pub to_state: u32,
+    /// Deterministic reason code for the transition.
+    pub reason_code: u32,
+    /// Ledger timestamp of the transition.
+    pub timestamp: u64,
+}
+
+/// Emitted when a feed is explicitly paused by an administrator.
+///
+/// # When Emitted
+/// Inside the admin pause path for a governed feed. Markets bound to the feed
+/// enter a deterministic paused handling rule until the feed recovers.
+///
+/// # Event Fields
+/// - `admin` - Admin address pausing the feed.
+/// - `feed_id` - Governed feed identifier paused.
+/// - `timestamp` - Ledger timestamp of the pause.
+#[contractevent(topics = ["feed_paused"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedPausedEvent {
+    /// Admin address pausing the feed.
+    pub admin: Address,
+    /// Governed feed identifier paused.
+    pub feed_id: Symbol,
+    /// Ledger timestamp of the pause.
+    pub timestamp: u64,
+}
+
+/// Emitted when a paused or tripped feed recovers to the active state.
+///
+/// # When Emitted
+/// When a feed satisfies the deterministic recovery conditions (fresh,
+/// continuous observation within bounds) and returns to `Active`.
+///
+/// # Event Fields
+/// - `feed_id` - Governed feed identifier that recovered.
+/// - `recovered_at` - Ledger timestamp of recovery.
+/// - `observation_timestamp` - Feed-side timestamp of the observation that
+///   satisfied recovery.
+#[contractevent(topics = ["feed_recovered"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedRecoveredEvent {
+    /// Governed feed identifier that recovered.
+    pub feed_id: Symbol,
+    /// Ledger timestamp of recovery.
+    pub recovered_at: u64,
+    /// Feed-side timestamp of the observation that satisfied recovery.
+    pub observation_timestamp: u64,
+}
+
+// ── Resolution Challenge Economic Events (#407) ──────────────────────────────
+
+/// Emitted when a resolution challenge is opened and a bond is posted.
+///
+/// # When Emitted
+/// Inside the challenge-window path when a challenger posts the bounded bond
+/// required to dispute a proposed resolution.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose resolution is challenged.
+/// - `challenger` - Address posting the challenge bond.
+/// - `bond` - Bond amount posted (bounded by protocol limits).
+/// - `timestamp` - Ledger timestamp the challenge was opened.
+#[contractevent(topics = ["resolution_challenge_opened"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolutionChallengeOpenedEvent {
+    /// Pool whose resolution is challenged.
+    pub pool_id: u64,
+    /// Address posting the challenge bond.
+    pub challenger: Address,
+    /// Bond amount posted (bounded by protocol limits).
+    pub bond: i128,
+    /// Ledger timestamp the challenge was opened.
+    pub timestamp: u64,
+}
+
+/// Emitted when a challenge bond is refunded to the challenger.
+///
+/// # When Emitted
+/// When the challenge succeeds (the proposed resolution is overturned) and the
+/// challenger's bond is returned in full.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose challenge succeeded.
+/// - `challenger` - Address receiving the refunded bond.
+/// - `amount` - Bond amount refunded.
+/// - `timestamp` - Ledger timestamp of the refund.
+#[contractevent(topics = ["challenge_bond_refunded"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeBondRefundedEvent {
+    /// Pool whose challenge succeeded.
+    pub pool_id: u64,
+    /// Address receiving the refunded bond.
+    pub challenger: Address,
+    /// Bond amount refunded.
+    pub amount: i128,
+    /// Ledger timestamp of the refund.
+    pub timestamp: u64,
+}
+
+/// Emitted when a challenge bond is forfeited.
+///
+/// # When Emitted
+/// When a challenge is rejected (the proposed resolution stands) and the
+/// challenger's bond is forfeited according to the explicit economic rules.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose challenge was rejected.
+/// - `challenger` - Address whose bond was forfeited.
+/// - `amount` - Bond amount forfeited.
+/// - `recipient` - Address receiving the forfeited bond.
+/// - `timestamp` - Ledger timestamp of the forfeiture.
+#[contractevent(topics = ["challenge_bond_forfeited"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeBondForfeitedEvent {
+    /// Pool whose challenge was rejected.
+    pub pool_id: u64,
+    /// Address whose bond was forfeited.
+    pub challenger: Address,
+    /// Bond amount forfeited.
+    pub amount: i128,
+    /// Address receiving the forfeited bond.
+    pub recipient: Address,
+    /// Ledger timestamp of the forfeiture.
+    pub timestamp: u64,
+}
+
+/// Emitted when a challenged resolution is settled as no-contest.
+///
+/// # When Emitted
+/// When the challenge-window rules determine the market cannot be resolved
+/// (e.g. unresolved dispute or invalid evidence) and the no-contest handling
+/// path is applied.
+///
+/// # Event Fields
+/// - `pool_id` - Pool settled as no-contest.
+/// - `challenger` - Address that opened the challenge, if any.
+/// - `bond_outcome` - Numeric outcome code for the bond
+///   (0=refunded, 1=forfeited, 2=no-bond).
+/// - `timestamp` - Ledger timestamp of the no-contest settlement.
+#[contractevent(topics = ["challenge_no_contest"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChallengeNoContestEvent {
+    /// Pool settled as no-contest.
+    pub pool_id: u64,
+    /// Address that opened the challenge, if any.
+    pub challenger: Address,
+    /// Numeric outcome code for the bond.
+    pub bond_outcome: u32,
+    /// Ledger timestamp of the no-contest settlement.
+    pub timestamp: u64,
+}
+
+// ── Commit-Reveal Voting Events (#408) ───────────────────────────────────────
+
+/// Emitted when an oracle submits a vote commitment.
+///
+/// # When Emitted
+/// During the commit phase of a multi-oracle resolution round, after the
+/// commitment hash is validated and recorded for the voter.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being resolved.
+/// - `oracle` - Oracle address submitting the commitment.
+/// - `commitment` - 32-byte commitment hash of the vote.
+/// - `timestamp` - Ledger timestamp of the commitment.
+#[contractevent(topics = ["oracle_vote_committed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteCommittedEvent {
+    /// Pool being resolved.
+    pub pool_id: u64,
+    /// Oracle address submitting the commitment.
+    pub oracle: Address,
+    /// 32-byte commitment hash of the vote.
+    pub commitment: BytesN<32>,
+    /// Ledger timestamp of the commitment.
+    pub timestamp: u64,
+}
+
+/// Emitted when an oracle reveals a previously committed vote.
+///
+/// # When Emitted
+/// During the reveal phase, after the revealed vote matches the stored
+/// commitment and is counted toward quorum.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being resolved.
+/// - `oracle` - Oracle address revealing the vote.
+/// - `outcome` - Outcome index revealed by the oracle.
+/// - `timestamp` - Ledger timestamp of the reveal.
+#[contractevent(topics = ["oracle_vote_revealed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteRevealedEvent {
+    /// Pool being resolved.
+    pub pool_id: u64,
+    /// Oracle address revealing the vote.
+    pub oracle: Address,
+    /// Outcome index revealed by the oracle.
+    pub outcome: u32,
+    /// Ledger timestamp of the reveal.
+    pub timestamp: u64,
+}
+
+/// Emitted when the reveal quorum is reached for a resolution round.
+///
+/// # When Emitted
+/// When the number of valid reveals meets the configured quorum threshold,
+/// allowing the resolution to be finalized deterministically.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose quorum was reached.
+/// - `outcome` - Winning outcome index determined by the reveals.
+/// - `reveal_count` - Number of valid reveals counted toward quorum.
+/// - `timestamp` - Ledger timestamp quorum was reached.
+#[contractevent(topics = ["oracle_vote_quorum_reached"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteQuorumReachedEvent {
+    /// Pool whose quorum was reached.
+    pub pool_id: u64,
+    /// Winning outcome index determined by the reveals.
+    pub outcome: u32,
+    /// Number of valid reveals counted toward quorum.
+    pub reveal_count: u32,
+    /// Ledger timestamp quorum was reached.
+    pub timestamp: u64,
+}
+
+/// Emitted when the reveal deadline passes without reaching quorum.
+///
+/// # When Emitted
+/// When the reveal phase deadline elapses and the reveal quorum was not met,
+/// triggering the deterministic recovery path for the resolution round.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose reveal quorum was missed.
+/// - `reveal_count` - Number of valid reveals received before the deadline.
+/// - `quorum_required` - Quorum threshold that was not met.
+/// - `timestamp` - Ledger timestamp of the missed-quorum recovery.
+#[contractevent(topics = ["oracle_vote_quorum_missed"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleVoteQuorumMissedEvent {
+    /// Pool whose reveal quorum was missed.
+    pub pool_id: u64,
+    /// Number of valid reveals received before the deadline.
+    pub reveal_count: u32,
+    /// Quorum threshold that was not met.
+    pub quorum_required: u32,
+    /// Ledger timestamp of the missed-quorum recovery.
+    pub timestamp: u64,
+}
+
 // ── Liquidity Accounting Events ──────────────────────────────────────────────
 //
 // Every liquidity accounting transition emits exactly one of the events below.

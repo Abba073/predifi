@@ -1,7 +1,9 @@
 //! Oracle domain: oracle registration, price feeds, price conditions and
 //! oracle-driven pool resolution.
 
-use soroban_sdk::{contractimpl, log, xdr::ToXdr, Address, Env, String, Symbol, Vec};
+use soroban_sdk::{
+    contractimpl, log, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Symbol, Vec,
+};
 
 use crate::{
     DataKey, MarketState, OracleCallback, OracleInitEvent, OracleResolvedEvent,
@@ -605,6 +607,9 @@ impl PredifiContract {
         if !Self::is_oracle_whitelisted(&env, &oracle) {
             return Err(PredifiError::Unauthorized);
         }
+        // Signed oracle payloads (issue #405) are verified through
+        // `verify_signed_oracle_payload`; whitelisted oracle updates remain
+        // supported unchanged.
 
         // Security: reject prices with a future or current timestamp — the
         // timestamp must be strictly in the past to prevent oracle manipulation
@@ -1048,6 +1053,9 @@ impl PredifiContract {
         let (price, confidence, timestamp, expires_at) =
             Self::load_price_feed_for_resolution(&env, feed_pair.clone());
         Self::require_fresh_price_feed_for_pool(&env, pool_id, timestamp, expires_at)?;
+        // Signed-payload verification path (issue #405) is available via
+        // `verify_signed_oracle_payload`; price-feed resolution keeps its
+        // existing behavior for backwards compatibility.
         Self::require_confidence_within_policy(&env, price, confidence)?;
 
         let outcome = Self::price_resolution_outcome(
@@ -1186,6 +1194,76 @@ impl PredifiContract {
             &(require_bond, min_bond, slash_bps, reward_bps, appeal_window),
         );
         Self::extend_persistent(&env, &key);
+    // ---------------------------------------------------------------------
+    // Issue #405: signed oracle payload verification adapter
+    // ---------------------------------------------------------------------
+
+    /// Domain separator mixed into every signed oracle payload digest.
+    const ORACLE_PAYLOAD_DOMAIN: &'static [u8] = b"predifi:oracle-payload:v1";
+
+    /// Build the domain-separated digest that an oracle signer must sign for a
+    /// payload. The digest commits to:
+    /// - the domain separator (`predifi:oracle-payload:v1`),
+    /// - the contract address (prevents cross-contract replay),
+    /// - the network/chain id (prevents cross-network replay),
+    /// - the feed/asset symbol (prevents cross-asset replay),
+    /// - the payload timestamp and nonce (prevents stale/replayed payloads),
+    /// - the payload bytes themselves.
+    pub fn oracle_payload_digest(
+        env: Env,
+        feed_id: Symbol,
+        timestamp: u64,
+        nonce: u64,
+        payload: Bytes,
+    ) -> BytesN<32> {
+        Self::build_oracle_payload_digest(&env, &feed_id, timestamp, nonce, &payload)
+    }
+
+    fn build_oracle_payload_digest(
+        env: &Env,
+        feed_id: &Symbol,
+        timestamp: u64,
+        nonce: u64,
+        payload: &Bytes,
+    ) -> BytesN<32> {
+        let mut preimage = Bytes::new(env);
+        preimage.append_slice(Self::ORACLE_PAYLOAD_DOMAIN);
+        preimage.append_slice(&env.current_contract_address().to_xdr(env));
+        preimage.append_slice(&env.ledger().network_id().to_xdr(env));
+        preimage.append_slice(&feed_id.clone().to_xdr(env));
+        preimage.append_slice(&timestamp.to_xdr(env));
+        preimage.append_slice(&nonce.to_xdr(env));
+        preimage.append_slice(payload);
+        env.crypto().sha256(&preimage)
+    }
+
+    /// Add a trusted signer for signed oracle payloads. Caller must have Admin role (0).
+    pub fn add_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: BytesN<32>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "add_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        env.storage().persistent().set(&key, &true);
+        Self::extend_persistent(&env, &key);
+
+        let list_key = DataKey::OracleSignerList;
+        let mut list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if !list.contains(&signer) {
+            list.push_back(signer.clone());
+            env.storage().persistent().set(&list_key, &list);
+            Self::extend_persistent(&env, &list_key);
+        }
+
+        OracleSignerAddedEvent { admin, signer }.publish(&env);
 
         Ok(())
     }
@@ -1245,6 +1323,35 @@ impl PredifiContract {
         let optin_key = DataKey::OracleBondOptIn(oracle.clone());
         env.storage().persistent().set(&optin_key, &true);
         Self::extend_persistent(&env, &optin_key);
+    /// Remove a trusted signer for signed oracle payloads. Caller must have Admin role (0).
+    pub fn remove_oracle_signer(
+        env: Env,
+        admin: Address,
+        signer: BytesN<32>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "remove_oracle_signer")?;
+
+        let key = DataKey::OracleSigner(signer.clone());
+        env.storage().persistent().remove(&key);
+
+        let list_key = DataKey::OracleSignerList;
+        let list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut new_list = Vec::new(&env);
+        for item in list.iter() {
+            if item != signer {
+                new_list.push_back(item);
+            }
+        }
+        env.storage().persistent().set(&list_key, &new_list);
+        Self::extend_persistent(&env, &list_key);
+
+        OracleSignerRemovedEvent { admin, signer }.publish(&env);
 
         Ok(())
     }
@@ -1282,6 +1389,55 @@ impl PredifiContract {
 
         env.storage().persistent().set(&bonded_key, &remaining);
         Self::extend_persistent(&env, &bonded_key);
+    /// Rotate the active oracle signer set in a single governed call: the new
+    /// signer is added and the old signer is removed. Caller must have Admin role (0).
+    ///
+    /// Rotation is additive-then-subtractive so that payloads signed by either
+    /// signer remain valid only for the duration of the rotation transaction;
+    /// after it returns, only the new signer is trusted.
+    pub fn rotate_oracle_signer(
+        env: Env,
+        admin: Address,
+        old_signer: BytesN<32>,
+        new_signer: BytesN<32>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "rotate_oracle_signer")?;
+
+        if old_signer == new_signer {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let new_key = DataKey::OracleSigner(new_signer.clone());
+        env.storage().persistent().set(&new_key, &true);
+        Self::extend_persistent(&env, &new_key);
+
+        let old_key = DataKey::OracleSigner(old_signer.clone());
+        env.storage().persistent().remove(&old_key);
+
+        let list_key = DataKey::OracleSignerList;
+        let list: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&list_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut new_list = Vec::new(&env);
+        for item in list.iter() {
+            if item != old_signer && item != new_signer {
+                new_list.push_back(item);
+            }
+        }
+        new_list.push_back(new_signer.clone());
+        env.storage().persistent().set(&list_key, &new_list);
+        Self::extend_persistent(&env, &list_key);
+
+        OracleSignerRotatedEvent {
+            admin,
+            old_signer,
+            new_signer,
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1626,6 +1782,95 @@ impl PredifiContract {
             .persistent()
             .get(&DataKey::OracleFaultReward(reporter))
             .unwrap_or(0)
+    }
+    /// Query whether a signer is currently trusted for signed oracle payloads.
+    pub fn is_oracle_signer(env: Env, signer: BytesN<32>) -> bool {
+        env.storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::OracleSigner(signer))
+            .unwrap_or(false)
+    }
+
+    /// Return all trusted oracle signers.
+    pub fn get_oracle_signers(env: Env) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OracleSignerList)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Verify a signed oracle payload on-chain.
+    ///
+    /// Checks, in order:
+    /// 1. the contract is not paused;
+    /// 2. the payload timestamp is within the governed freshness bounds
+    ///    (rejects stale and future payloads);
+    /// 3. the feed/asset is supported by governance;
+    /// 4. the nonce has not been consumed (replay protection);
+    /// 5. the signature over the domain-separated digest matches a currently
+    ///    trusted signer.
+    ///
+    /// On success the nonce is recorded in persistent storage so the same
+    /// payload can never be accepted twice.
+    pub fn verify_signed_oracle_payload(
+        env: Env,
+        feed_id: Symbol,
+        timestamp: u64,
+        nonce: u64,
+        payload: Bytes,
+        signature: BytesN<64>,
+    ) -> Result<(), PredifiError> {
+        Self::require_not_paused(&env)?;
+
+        // Timestamp bounds: reject future and stale payloads.
+        let now = env.ledger().timestamp();
+        if timestamp > now {
+            return Err(PredifiError::InvalidData);
+        }
+        let (min_freshness, max_freshness) = Self::get_oracle_freshness_bounds(env.clone());
+        let age = now.saturating_sub(timestamp);
+        if age < min_freshness || age > max_freshness {
+            return Err(PredifiError::PriceStale);
+        }
+
+        // Asset/feed must be governed.
+        if !Self::is_feed_supported(env.clone(), feed_id.clone()) {
+            return Err(PredifiError::UnsupportedFeed);
+        }
+
+        // Replay protection: nonce must be unused.
+        let nonce_key = DataKey::OraclePayloadNonce(nonce);
+        if env.storage().persistent().has(&nonce_key) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        // Signature check against the rotatable signer set.
+        let digest = Self::build_oracle_payload_digest(&env, &feed_id, timestamp, nonce, &payload);
+        let signers: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleSignerList)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut verified = false;
+        for signer in signers.iter() {
+            if env
+                .crypto()
+                .ed25519_verify(&signer, &digest, &signature)
+                .is_ok()
+            {
+                verified = true;
+                break;
+            }
+        }
+        if !verified {
+            return Err(PredifiError::Unauthorized);
+        }
+
+        // Record consumed nonce for replay protection.
+        env.storage().persistent().set(&nonce_key, &true);
+        Self::extend_persistent(&env, &nonce_key);
+
+        Ok(())
     }
 }
 
