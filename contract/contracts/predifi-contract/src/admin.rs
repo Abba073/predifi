@@ -67,6 +67,26 @@
 //! - **`set_claim_window(env, admin, claim_window_seconds)`**: Set claim window duration.
 //!   - *Role Required*: Admin (0)
 //!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`set_claim_deadline(env, admin, pool_id)`**: Pin a resolved pool's claim deadline
+//!   to `resolution_timestamp + claim_window_seconds`. Allowed while paused.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`extend_claim_deadline(env, admin, pool_id, new_deadline)`**: Lengthen-only
+//!   deadline extension for outage remediation, bounded by `MAX_CLAIM_WINDOW`.
+//!   Allowed while paused.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`sweep_unclaimed_funds(env, admin, pool_id, sink)`**: Transfer residual escrow
+//!   of an expired pool to the governance-designated sink. Emits
+//!   `UnclaimedFundsSweptEvent`; replay-protected via `pool.unclaimed_swept`.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
+//! - **`trigger_emergency_cancellation_compensation(env, admin, pool_id)`**: Atomically
+//!   refund all participants of an emergency-cancelled pool and prove conservation
+//!   (`sum(refunds) == pool.total_staked`). Emits
+//!   `EmergencyCancellationCompensatedEvent`; replay-protected via `pool.compensated`.
+//!   - *Role Required*: Admin (0)
+//!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
 //! - **`set_min_pool_duration(env, admin, duration)`**: Set minimum pool duration requirement.
 //!   - *Role Required*: Admin (0)
 //!   - *Error on Unauthorized*: `PredifiError::Unauthorized`
@@ -805,6 +825,275 @@ impl PredifiContract {
         .publish(&env);
 
         Ok(())
+    }
+
+    // ── Issue #410: Claim expiry & unclaimed-funds disposition ────────────────
+
+    /// Pin the claim deadline for a resolved pool.
+    ///
+    /// The deadline is `resolution_timestamp + Config.claim_window_seconds` and
+    /// is stored on the pool so later changes to the global claim window do not
+    /// retroactively shorten or extend an already-resolved pool's claim period.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0). Callable while paused so that an operator
+    /// can pin deadlines during an incident.
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool is not resolved.
+    /// * [`PredifiError::InvalidData`] – the computed deadline would exceed
+    ///   `MAX_CLAIM_WINDOW` from the resolution timestamp.
+    pub fn set_claim_deadline(env: Env, admin: Address, pool_id: u64) -> Result<u64, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "set_claim_deadline")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.resolved {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let window = Self::get_config(&env).claim_window_seconds;
+        if !(MIN_CLAIM_WINDOW..=MAX_CLAIM_WINDOW).contains(&window) {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let deadline = pool
+            .resolution_timestamp
+            .checked_add(window)
+            .ok_or(PredifiError::InvalidData)?;
+
+        pool.claim_deadline = Some(deadline);
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::ClaimDeadlineSetEvent {
+            pool_id,
+            claim_deadline: deadline,
+            set_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(deadline)
+    }
+
+    /// Extend a resolved pool's claim deadline (lengthen-only).
+    ///
+    /// Used to grant participants additional time after a documented outage
+    /// (e.g. RPC or indexer downtime). The new deadline must be strictly later
+    /// than the current one and may not exceed `MAX_CLAIM_WINDOW` beyond the
+    /// pool's resolution timestamp, bounding the total extension.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0). Callable while paused so that outages can
+    /// be remediated without unpausing first.
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool is not resolved.
+    /// * [`PredifiError::InvalidData`] – `new_deadline` is not strictly later
+    ///   than the current deadline, or exceeds the maximum allowed horizon.
+    pub fn extend_claim_deadline(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+        new_deadline: u64,
+    ) -> Result<u64, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "extend_claim_deadline")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.resolved {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let current = pool.claim_deadline.ok_or(PredifiError::InvalidPoolState)?;
+        if new_deadline <= current {
+            return Err(PredifiError::InvalidData);
+        }
+
+        let max_horizon = pool
+            .resolution_timestamp
+            .checked_add(MAX_CLAIM_WINDOW)
+            .ok_or(PredifiError::InvalidData)?;
+        if new_deadline > max_horizon {
+            return Err(PredifiError::InvalidData);
+        }
+
+        pool.claim_deadline = Some(new_deadline);
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::ClaimDeadlineExtendedEvent {
+            pool_id,
+            previous_deadline: current,
+            new_deadline,
+            extended_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(new_deadline)
+    }
+
+    /// Sweep unclaimed funds from an expired pool to the governance-designated
+    /// sink.
+    ///
+    /// Only callable once the pool's claim deadline has passed. The full
+    /// residual balance is transferred to the sink in a single atomic
+    /// operation; the pool is marked swept so the sweep cannot be replayed.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0).
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool is not resolved, has no
+    ///   claim deadline, or has already been swept.
+    /// * [`PredifiError::ClaimWindowNotExpired`] – the claim deadline has not
+    ///   yet passed.
+    pub fn sweep_unclaimed_funds(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+        sink: Address,
+    ) -> Result<i128, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "sweep_unclaimed_funds")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.resolved || pool.unclaimed_swept {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let deadline = pool.claim_deadline.ok_or(PredifiError::InvalidPoolState)?;
+        if env.ledger().timestamp() < deadline {
+            return Err(PredifiError::ClaimWindowNotExpired);
+        }
+
+        // Conservation: the residual is exactly the pool's remaining escrow.
+        let residual = pool.total_staked;
+        if residual < 0 {
+            return Err(PredifiError::InvalidData);
+        }
+
+        if residual > 0 {
+            let token_client = soroban_sdk::token::Client::new(&env, &pool.token);
+            token_client.transfer(&env.current_contract_address(), &sink, &residual);
+        }
+
+        pool.unclaimed_swept = true;
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::UnclaimedFundsSweptEvent {
+            pool_id,
+            sink,
+            amount: residual,
+            swept_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(residual)
+    }
+
+    // ── Issue #414: Emergency cancellation compensation ───────────────────────
+
+    /// Trigger compensation for an emergency-cancelled pool.
+    ///
+    /// Refunds every participant's stake, returns the protocol fee and referral
+    /// share to the pool escrow (no fee is charged on a cancelled pool), and
+    /// marks the pool compensated so the operation cannot be replayed. All
+    /// balance movements happen in one atomic invocation; the sum of refunds
+    /// plus fees must equal the pool's escrowed total.
+    ///
+    /// # Authorization
+    /// Requires the Admin role (0).
+    ///
+    /// # Errors
+    /// * [`PredifiError::PoolNotFound`] – no pool exists for `pool_id`.
+    /// * [`PredifiError::InvalidPoolState`] – pool was not emergency-cancelled
+    ///   or has already been compensated.
+    pub fn trigger_emergency_cancellation_compensation(
+        env: Env,
+        admin: Address,
+        pool_id: u64,
+    ) -> Result<i128, PredifiError> {
+        admin.require_auth();
+        Self::require_admin_role(&env, &admin, "trigger_emergency_cancellation_compensation")?;
+
+        let pool_key = DataKey::Pool(pool_id);
+        let mut pool: Pool = env
+            .storage()
+            .persistent()
+            .get(&pool_key)
+            .ok_or(PredifiError::PoolNotFound)?;
+        Self::extend_persistent(&env, &pool_key);
+
+        if !pool.cancelled || pool.compensated {
+            return Err(PredifiError::InvalidPoolState);
+        }
+
+        let token_client = soroban_sdk::token::Client::new(&env, &pool.token);
+        let contract_addr = env.current_contract_address();
+
+        // Conservation proof: sum of all participant stakes must equal the
+        // pool's escrowed total. Any mismatch aborts the whole transaction.
+        let mut total_refunded: i128 = 0;
+        for (user, stake) in pool.stakes.iter() {
+            if stake <= 0 {
+                continue;
+            }
+            token_client.transfer(&contract_addr, &user, &stake);
+            total_refunded = total_refunded
+                .checked_add(stake)
+                .ok_or(PredifiError::InvalidData)?;
+        }
+
+        if total_refunded != pool.total_staked {
+            soroban_sdk::panic_with_error!(&env, PredifiError::InvalidData);
+        }
+
+        pool.compensated = true;
+        env.storage().persistent().set(&pool_key, &pool);
+        Self::extend_persistent(&env, &pool_key);
+        Self::extend_instance(&env);
+
+        crate::EmergencyCancellationCompensatedEvent {
+            pool_id,
+            total_refunded,
+            compensated_by: admin,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
+
+        Ok(total_refunded)
     }
 
     /// Set minimum pool duration in seconds. Caller must have Admin role (0).

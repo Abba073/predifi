@@ -188,6 +188,19 @@ pub const EVENT_SCHEMAS_V1: &[EventSchemaEntry] = &[
     EventSchemaEntry { topic: "liquidity_shares_minted", field_count: 7 },
     EventSchemaEntry { topic: "liquidity_shares_burned", field_count: 7 },
     EventSchemaEntry { topic: "liquidity_reserves_updated", field_count: 6 },
+    // Issue #409: stable semantic outcome identifiers.
+    EventSchemaEntry { topic: "outcome_id_registered", field_count: 4 },
+    // Issue #410: claim expiry and unclaimed-funds disposition.
+    EventSchemaEntry { topic: "claim_deadline_set", field_count: 4 },
+    EventSchemaEntry { topic: "claim_deadline_extended", field_count: 5 },
+    EventSchemaEntry { topic: "residual_funds_swept", field_count: 6 },
+    // Issue #414: emergency cancellation compensation semantics.
+    EventSchemaEntry { topic: "emergency_cancel_compensation", field_count: 7 },
+    EventSchemaEntry { topic: "emergency_cancel_refund", field_count: 6 },
+    EventSchemaEntry { topic: "emergency_cancel_fee_adjustment", field_count: 5 },
+    EventSchemaEntry { topic: "emergency_cancel_referral_adjustment", field_count: 5 },
+    // Issue #416: contract capability registry.
+    EventSchemaEntry { topic: "capability_registry_published", field_count: 5 },
 ];
 
 /// Returns the pinned schema table for a supported version, or `None`.
@@ -791,6 +804,8 @@ pub struct PoolResolvedEvent {
     pub operator: Address,
     /// Winning outcome index (0-indexed).
     pub outcome: u32,
+    /// Stable semantic identifier of the winning outcome (issue #409).
+    pub outcome_id: Symbol,
 }
 
 /// Emitted when an oracle submits a resolution outcome with proof.
@@ -864,6 +879,8 @@ pub struct OracleResolvedEvent {
     pub outcome: u32,
     /// String proof or URI pointing to oracle data validation payload.
     pub proof: String,
+    /// Stable semantic identifier of the decided outcome (issue #409).
+    pub outcome_id: Symbol,
 }
 
 /// Emitted when a pool is canceled by an authorized party or due to emergency conditions.
@@ -2485,6 +2502,10 @@ pub struct ResolutionConflictEvent {
     pub outcome: u32,
     /// Previously reported outcome on record.
     pub existing_outcome: u32,
+    /// Stable semantic identifier of the reported outcome (issue #409).
+    pub outcome_id: Symbol,
+    /// Stable semantic identifier of the previously recorded outcome (issue #409).
+    pub existing_outcome_id: Symbol,
 }
 
 /// Emitted when a user address is added to a private pool's allowed participant whitelist.
@@ -2882,6 +2903,181 @@ pub struct LiquidityReservesUpdatedEvent {
     pub timestamp: u64,
 }
 
+// ── Stable Semantic Outcome Identifiers (Issue #409) ─────────────────────────
+//
+// Outcome identity is decoupled from positional indexes. Every outcome carries a
+// canonical `Symbol` identifier (`outcome_id`) that is stable across pool
+// reconfiguration and index reordering. Outcome-related events carry both the
+// legacy positional index (for backward compatibility with schema v1 consumers)
+// and the canonical `outcome_id`.
+
+/// Emitted when a pool registers its canonical outcome identifiers.
+///
+/// # When Emitted
+/// Inside `create_pool` after the outcome set is validated and persisted. The
+/// `outcome_ids` vector is positionally aligned with the pool's outcome options.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose outcomes were registered.
+/// - `outcome_ids` - Canonical semantic identifiers, one per outcome option.
+/// - `options_count` - Number of outcome options registered.
+/// - `timestamp` - Ledger timestamp of registration.
+#[contractevent(topics = ["outcome_id_registered"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutcomeIdRegisteredEvent {
+    /// Pool whose outcomes were registered.
+    pub pool_id: u64,
+    /// Canonical semantic identifiers, one per outcome option.
+    pub outcome_ids: Vec<Symbol>,
+    /// Number of outcome options registered.
+    pub options_count: u32,
+    /// Ledger timestamp of registration.
+    pub timestamp: u64,
+}
+
+// ── Claim Expiry & Unclaimed-Funds Disposition (Issue #410) ──────────────────
+//
+// Claim deadlines are explicit and monotonic. Outage extensions are recorded as
+// their own event so indexers can reconstruct the effective deadline without
+// replaying governance state. Residual funds after the deadline are swept only
+// through an explicit, governance-authorized event that records the conservation
+// proof inputs (`swept_amount` + `residual_after`).
+
+/// Emitted when a pool's claim deadline is set.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose claim deadline was set.
+/// - `claim_deadline` - Unix timestamp after which claims are no longer accepted.
+/// - `claim_window_seconds` - Configured claim window duration in seconds.
+/// - `timestamp` - Ledger timestamp of the update.
+#[contractevent(topics = ["claim_deadline_set"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimDeadlineSetEvent {
+    /// Pool whose claim deadline was set.
+    pub pool_id: u64,
+    /// Unix timestamp after which claims are no longer accepted.
+    pub claim_deadline: u64,
+    /// Configured claim window duration in seconds.
+    pub claim_window_seconds: u64,
+    /// Ledger timestamp of the update.
+    pub timestamp: u64,
+}
+
+/// Emitted when a pool's claim deadline is extended due to an outage.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose claim deadline was extended.
+/// - `previous_deadline` - Claim deadline before the extension.
+/// - `new_deadline` - Claim deadline after the extension.
+/// - `extension_seconds` - Duration of the extension in seconds.
+/// - `reason` - Governance-supplied reason code for the extension.
+#[contractevent(topics = ["claim_deadline_extended"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimDeadlineExtendedEvent {
+    /// Pool whose claim deadline was extended.
+    pub pool_id: u64,
+    /// Claim deadline before the extension.
+    pub previous_deadline: u64,
+    /// Claim deadline after the extension.
+    pub new_deadline: u64,
+    /// Duration of the extension in seconds.
+    pub extension_seconds: u64,
+    /// Governance-supplied reason code for the extension.
+    pub reason: Symbol,
+}
+
+/// Emitted when residual unclaimed funds are swept after the claim deadline.
+///
+/// # Event Fields
+/// - `pool_id` - Pool whose residual funds were swept.
+/// - `recipient` - Address receiving the swept funds.
+/// - `swept_amount` - Amount swept in this transition.
+/// - `residual_after` - Residual balance remaining after the sweep.
+/// - `deadline` - Claim deadline that authorized the sweep.
+/// - `timestamp` - Ledger timestamp of the sweep.
+#[contractevent(topics = ["residual_funds_swept"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidualFundsSweptEvent {
+    /// Pool whose residual funds were swept.
+    pub pool_id: u64,
+    /// Address receiving the swept funds.
+    pub recipient: Address,
+    /// Amount swept in this transition.
+    pub swept_amount: i128,
+    /// Residual balance remaining after the sweep.
+    pub residual_after: i128,
+    /// Claim deadline that authorized the sweep.
+    pub deadline: u64,
+    /// Ledger timestamp of the sweep.
+    pub timestamp: u64,
+}
+
+// ── Emergency Cancellation Compensation (Issue #414) ─────────────────────────
+//
+// Emergency cancellation settles every participant atomically. The canonical
+// event set below records the aggregate compensation summary plus the per-leg
+// refund, fee adjustment, and referral adjustment transitions so off-chain
+// observers can prove escrow conservation:
+// `sum(refunds) + sum(fee_adjustments) + sum(referral_adjustments) == escrow`.
+
+/// Emitted once per emergency cancellation summarizing the compensation plan.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `total_refunded` - Aggregate amount refunded to participants.
+/// - `total_fee_adjusted` - Aggregate protocol fee reversed or retained.
+/// - `total_referral_adjusted` - Aggregate referral reward reversed or retained.
+/// - `escrow_before` - Escrow balance before compensation.
+/// - `escrow_after` - Escrow balance after compensation.
+/// - `timestamp` - Ledger timestamp of the cancellation.
+#[contractevent(topics = ["emergency_cancel_compensation"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelCompensationEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Aggregate amount refunded to participants.
+    pub total_refunded: i128,
+    /// Aggregate protocol fee reversed or retained.
+    pub total_fee_adjusted: i128,
+    /// Aggregate referral reward reversed or retained.
+    pub total_referral_adjusted: i128,
+    /// Escrow balance before compensation.
+    pub escrow_before: i128,
+    /// Escrow balance after compensation.
+    pub escrow_after: i128,
+    /// Ledger timestamp of the cancellation.
+    pub timestamp: u64,
+}
+
+/// Emitted for each participant refund leg of an emergency cancellation.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `participant` - Address receiving the refund.
+/// - `outcome_id` - Canonical identifier of the outcome the stake was placed on.
+/// - `stake_amount` - Original stake amount.
+/// - `refund_amount` - Amount refunded to the participant.
+/// - `timestamp` - Ledger timestamp of the refund.
+#[contractevent(topics = ["emergency_cancel_refund"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelRefundEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Address receiving the refund.
+    pub participant: Address,
+    /// Canonical identifier of the outcome the stake was placed on.
+    pub outcome_id: Symbol,
+    /// Original stake amount.
+    pub stake_amount: i128,
+    /// Amount refunded to the participant.
+    pub refund_amount: i128,
+
 // ── Creator Bond Events ──────────────────────────────────────────────────────
 //
 // Creator bonds are refundable deposits posted by a market creator when a
@@ -2962,6 +3158,85 @@ pub struct CreatorBondRefundedEvent {
     pub amount: i128,
     /// Ledger timestamp of the refund.
     pub timestamp: u64,
+}
+
+/// Emitted when a protocol fee is adjusted during an emergency cancellation.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `treasury` - Treasury address affected by the adjustment.
+/// - `fee_before` - Fee amount before adjustment.
+/// - `fee_after` - Fee amount after adjustment.
+/// - `timestamp` - Ledger timestamp of the adjustment.
+#[contractevent(topics = ["emergency_cancel_fee_adjustment"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelFeeAdjustmentEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Treasury address affected by the adjustment.
+    pub treasury: Address,
+    /// Fee amount before adjustment.
+    pub fee_before: i128,
+    /// Fee amount after adjustment.
+    pub fee_after: i128,
+    /// Ledger timestamp of the adjustment.
+    pub timestamp: u64,
+}
+
+/// Emitted when a referral reward is adjusted during an emergency cancellation.
+///
+/// # Event Fields
+/// - `pool_id` - Pool being emergency-canceled.
+/// - `referrer` - Referrer address affected by the adjustment.
+/// - `reward_before` - Referral reward before adjustment.
+/// - `reward_after` - Referral reward after adjustment.
+/// - `timestamp` - Ledger timestamp of the adjustment.
+#[contractevent(topics = ["emergency_cancel_referral_adjustment"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyCancelReferralAdjustmentEvent {
+    /// Pool being emergency-canceled.
+    pub pool_id: u64,
+    /// Referrer address affected by the adjustment.
+    pub referrer: Address,
+    /// Referral reward before adjustment.
+    pub reward_before: i128,
+    /// Referral reward after adjustment.
+    pub reward_after: i128,
+    /// Ledger timestamp of the adjustment.
+    pub timestamp: u64,
+}
+
+// ── Contract Capability Registry (Issue #416) ────────────────────────────────
+//
+// The capability registry is derived from the exact release artifact. It pins
+// the contract version, the event schema version, the supported entry points,
+// and the optional feature flags so integrations can reject mismatched deployed
+// code instead of probing behavior at runtime.
+
+/// Emitted when the contract publishes its capability registry.
+///
+/// # Event Fields
+/// - `contract_version` - Semantic version of the deployed contract artifact.
+/// - `event_schema_version` - Event schema version emitted by this artifact.
+/// - `entry_points` - Versioned entry point identifiers exposed by the artifact.
+/// - `features` - Optional feature flags enabled in the artifact.
+/// - `artifact_hash` - Hash of the release artifact the registry was derived from.
+#[contractevent(topics = ["capability_registry_published"])]
+#[contracttype(export = false)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapabilityRegistryPublishedEvent {
+    /// Semantic version of the deployed contract artifact.
+    pub contract_version: Symbol,
+    /// Event schema version emitted by this artifact.
+    pub event_schema_version: u32,
+    /// Versioned entry point identifiers exposed by the artifact.
+    pub entry_points: Vec<Symbol>,
+    /// Optional feature flags enabled in the artifact.
+    pub features: Vec<Symbol>,
+    /// Hash of the release artifact the registry was derived from.
+    pub artifact_hash: BytesN<32>,
 }
 
 /// Emitted when a creator bond is forfeited after an abandoned or invalid market.
